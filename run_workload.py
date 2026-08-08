@@ -466,6 +466,11 @@ class E6DataEngine(PooledEngine):
 
     def run(self, query: Query, fetch: str, timeout: Optional[float]):
         conn, cursor = handle = self._acquire()
+        # Borrowing (and possibly opening) a connection is not query time: the
+        # clock the runner records starts here, after the pool has handed one
+        # over. Without this an unwarmed pool charges connection setup to the
+        # first queries' latency.
+        exec_started = time.monotonic()
         watchdog = None
         if timeout:
             watchdog = threading.Timer(timeout, self._cancel, args=(cursor,))
@@ -487,7 +492,8 @@ class E6DataEngine(PooledEngine):
             except Exception:
                 pass
             healthy = True
-            return {"rows": max(rows, 0), "query_id": str(query_id or "")}
+            return {"rows": max(rows, 0), "query_id": str(query_id or ""),
+                    "exec_started": exec_started}
         finally:
             self._end(cursor)
             if watchdog is not None:
@@ -534,6 +540,7 @@ class DatabricksEngine(PooledEngine):
 
     def run(self, query: Query, fetch: str, timeout: Optional[float]):
         conn, cursor = handle = self._acquire()
+        exec_started = time.monotonic()   # see the note in E6DataEngine.run
         watchdog = None
         if timeout:
             watchdog = threading.Timer(timeout, self._cancel, args=(cursor,))
@@ -554,7 +561,8 @@ class DatabricksEngine(PooledEngine):
                 cursor.fetchone()
                 rows = 1
             healthy = True
-            return {"rows": rows, "query_id": str(getattr(cursor, "query_id", "") or "")}
+            return {"rows": rows, "query_id": str(getattr(cursor, "query_id", "") or ""),
+                    "exec_started": exec_started}
         finally:
             self._end(cursor)
             if watchdog is not None:
@@ -717,6 +725,12 @@ class WorkloadRunner:
             result.status = "ok"
             result.rows = payload.get("rows", 0)
             result.query_id = payload.get("query_id", "")
+            # Engines report when execution actually began, i.e. after a
+            # connection was in hand. Waiting for one is real delay, so it
+            # stays in `lag` -- it just isn't query time.
+            exec_started = payload.get("exec_started")
+            if exec_started is not None:
+                result.started = exec_started - self.t0
         except BaseException as exc:  # noqa: BLE001 - recorded per query
             result.status = "error"
             result.error = ("%s: %s" % (type(exc).__name__, exc)).replace("\n", " ")[:300]
@@ -1084,7 +1098,8 @@ def write_results(path: str, results: List[Result]) -> None:
             )
 
 
-def print_summary(results: List[Result], wall: float) -> None:
+def print_summary(results: List[Result], wall: float,
+                  workers: int = 0, target_qps: float = 0.0) -> None:
     total = len(results)
     ok = [r for r in results if r.status == "ok"]
     failed = [r for r in results if r.status == "error"]
@@ -1103,6 +1118,23 @@ def print_summary(results: List[Result], wall: float) -> None:
     if dropped:
         print("  dropped (backlog) : %d" % len(dropped))
     print("Throughput          : %.2f queries/s completed" % (len(ok) / wall if wall else 0))
+
+    # Little's law: the queries in flight on average are what the rate and the
+    # latency together demand. Comparing that with --workers says whether the
+    # run measured the engine or measured the client's own ceiling.
+    if latencies and wall:
+        concurrency = sum(l / 1000.0 for l in latencies) / wall
+        print("Mean concurrency    : %.1f queries in flight" % concurrency)
+        if workers and concurrency >= 0.9 * workers:
+            print("  ! at the --workers ceiling (%d) -- the client shaped this "
+                  "run, not the engine. Re-run with --workers %d or more."
+                  % (workers, int(concurrency * 2) + 1))
+        if target_qps:
+            delivered = len(results) / wall
+            if delivered < 0.95 * target_qps:
+                print("  ! pattern asked for %.0f q/s peak but only %.1f q/s was "
+                      "fired -- the run did not deliver the requested rate."
+                      % (target_qps, delivered))
 
     if latencies:
         print("\nLatency (ms)        : min %.0f | p50 %.0f | p90 %.0f | p95 %.0f | "
@@ -1326,7 +1358,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if runner.results:
         write_results(args.out, runner.results)
-        print_summary(runner.results, wall)
+        print_summary(runner.results, wall, workers=args.workers,
+                      target_qps=max((c for _, c in timeline), default=0)
+                      if timeline else 0)
         print("Per-query results written to %s" % args.out)
     else:
         print("No queries were executed.")

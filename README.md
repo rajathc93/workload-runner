@@ -243,6 +243,24 @@ a slow engine shows up as rising latency and backlog rather than a silently
 reduced request rate. Connections are pooled and reused across queries, so
 latency reflects query execution rather than connection setup.
 
+### Sizing the client for a rate
+
+The queries in flight at a given rate are fixed by arithmetic, not by choice:
+`concurrency = rate x latency`. 50 qps against 2s queries needs ~100 in flight;
+if the engine slows to 10s under that load, it needs ~500. `--workers` caps both
+the thread pool and the connection pool, so when it is below that number the run
+silently becomes a `--workers`-concurrency test instead of the rate you asked
+for.
+
+The summary prints `Mean concurrency` for exactly this reason, and warns when the
+run sat at the `--workers` ceiling or fired less than the pattern asked for. A
+result with either warning describes the client, not the engine.
+
+Latency is measured from the moment a connection is in hand, so an unwarmed pool
+no longer charges connection setup to query time — verified at 50 qps against a
+simulated 1.2s connect: measured p95 2005ms against a true query time of 2000ms.
+Connection waits still show up in `lag_ms`, where they belong.
+
 Two things to check before trusting a result:
 
 - **Schedule lag.** If p95 lag climbs past a second, the requested rate was not
