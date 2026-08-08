@@ -131,6 +131,23 @@ environment (`E6_HOST`, `E6_PORT`, `E6_USER`, `E6_TOKEN`, `E6_CATALOG`,
 | `--max-inflight N` | Shed load instead of queueing once N queries are in flight; shed queries are recorded as `dropped` |
 | `--log-file PATH` | Tee the per-second log to a file as well as stderr |
 | `--timeout S` | Cancel a query after S seconds |
+| `--drain-timeout T` | How long to wait for in-flight queries once the pattern ends or the run is stopped (default `120`). Past it they are cancelled and recorded as `abandoned`; `0` waits forever |
+
+### Stopping a run
+
+First Ctrl-C stops firing new queries and lets the in-flight ones finish, up to
+`--drain-timeout`. Second Ctrl-C abandons them immediately and still writes the
+results CSV. Third exits on the spot.
+
+This matters because the worker pool's threads are not daemons: a query wedged
+in the driver would otherwise hang the process through Ctrl-C and through
+interpreter exit alike, which is why the drain is bounded rather than a plain
+`shutdown(wait=True)`.
+
+Sequential mode is the exception. It executes on the main thread, so a query
+stuck in the driver blocks signal handling entirely and no amount of Ctrl-C will
+land. Give sequential runs a `--timeout` so the watchdog can cancel the cursor,
+or kill the process from another shell (`pkill -9 -f run_workload.py`).
 
 ## Command cheat sheet
 

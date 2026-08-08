@@ -281,6 +281,9 @@ class DryRunEngine:
     def warmup(self, count: int) -> None:  # pragma: no cover - nothing to warm
         pass
 
+    def cancel_all(self) -> int:  # pragma: no cover - nothing to cancel
+        return 0
+
     def run(self, query: Query, fetch: str, timeout: Optional[float]):
         with self._lock:
             delay = self._rand.uniform(self._min_ms, self._max_ms) / 1000.0
@@ -314,6 +317,7 @@ class PooledEngine:
         self._created = 0
         self._lock = threading.Lock()
         self._closed = False
+        self._active: set = set()   # cursors currently executing a query
 
     def _connect(self):
         """Return a (connection, cursor) pair ready to execute queries."""
@@ -393,6 +397,27 @@ class PooledEngine:
         except Exception:
             pass
 
+    def _begin(self, cursor) -> None:
+        with self._lock:
+            self._active.add(cursor)
+
+    def _end(self, cursor) -> None:
+        with self._lock:
+            self._active.discard(cursor)
+
+    def cancel_all(self) -> int:
+        """
+        Ask the engine to cancel every query currently executing.
+
+        Used when a run is abandoned, so the engine is told to stop working
+        rather than being left to finish queries nobody is waiting for.
+        """
+        with self._lock:
+            cursors = list(self._active)
+        for cursor in cursors:
+            self._cancel(cursor)
+        return len(cursors)
+
     def close(self) -> None:
         self._closed = True
         while True:
@@ -447,6 +472,7 @@ class E6DataEngine(PooledEngine):
             watchdog.daemon = True
             watchdog.start()
         healthy = False
+        self._begin(cursor)
         try:
             query_id = cursor.execute(query.sql)
             rows = 0
@@ -463,6 +489,7 @@ class E6DataEngine(PooledEngine):
             healthy = True
             return {"rows": max(rows, 0), "query_id": str(query_id or "")}
         finally:
+            self._end(cursor)
             if watchdog is not None:
                 watchdog.cancel()
             if healthy:
@@ -513,6 +540,7 @@ class DatabricksEngine(PooledEngine):
             watchdog.daemon = True
             watchdog.start()
         healthy = False
+        self._begin(cursor)
         try:
             cursor.execute(query.sql)
             rows = 0
@@ -528,6 +556,7 @@ class DatabricksEngine(PooledEngine):
             healthy = True
             return {"rows": rows, "query_id": str(getattr(cursor, "query_id", "") or "")}
         finally:
+            self._end(cursor)
             if watchdog is not None:
                 watchdog.cancel()
             self._release(handle, healthy)
@@ -620,6 +649,10 @@ class WorkloadRunner:
             self._timeline_map = {}
         self._log_fh = None
         self._wall_start: Optional[float] = None
+        self._futures: List = []
+        self.abandoned = 0
+        # Set by the second Ctrl-C: give up on the drain immediately.
+        self._stop_hard = threading.Event()
 
     # -- scheduling --------------------------------------------------------- #
 
@@ -708,7 +741,7 @@ class WorkloadRunner:
                 return
             self.stats.inflight += 1
             self.stats.submitted += 1
-        pool.submit(self._execute, result, query)
+        self._futures.append(pool.submit(self._execute, result, query))
 
     # -- reporting ---------------------------------------------------------- #
 
@@ -787,6 +820,47 @@ class WorkloadRunner:
                 )
             )
             prev_fired, prev_started, prev_done = fired, started, done
+
+    def _drain(self, pool: ThreadPoolExecutor) -> None:
+        """
+        Wait for in-flight queries -- but not forever.
+
+        A query wedged in the driver would otherwise hang the process for good:
+        the pool's threads are non-daemon, so `pool.shutdown(wait=True)` ignores
+        Ctrl-C and even interpreter exit blocks on them. Past the deadline the
+        engine is asked to cancel what is still running, the stragglers are
+        recorded as `abandoned`, and main() exits without joining them.
+        """
+        limit = self.args.drain_timeout or 0
+        if not limit:
+            pool.shutdown(wait=True)
+            return
+
+        deadline = time.monotonic() + limit
+        pending = [f for f in self._futures if not f.done()]
+        while pending and time.monotonic() < deadline:
+            if self._stop_hard.wait(0.25):
+                break
+            pending = [f for f in pending if not f.done()]
+
+        if not pending:
+            pool.shutdown(wait=True)
+            return
+
+        self.abandoned = len(pending)
+        self._emit(
+            "! %d quer%s still running after %s -- cancelling and abandoning"
+            % (self.abandoned, "y" if self.abandoned == 1 else "ies",
+               format_duration(limit))
+        )
+        cancelled = self.engine.cancel_all()
+        if cancelled:
+            self._emit("! asked the engine to cancel %d query/queries" % cancelled)
+        for future in pending:
+            future.cancel()
+        # wait=False: the stuck threads are left where they are. main() exits
+        # the process outright rather than waiting on them.
+        pool.shutdown(wait=False)
 
     # -- main loop ---------------------------------------------------------- #
 
@@ -965,7 +1039,7 @@ class WorkloadRunner:
         if not self._stop.is_set():
             print("\nPattern complete -- draining %d in-flight quer%s..."
                   % (self.stats.inflight, "y" if self.stats.inflight == 1 else "ies"))
-        pool.shutdown(wait=True)
+        self._drain(pool)
         self._stop.set()
         reporter.join(timeout=2)
         self._emit_run_end()
@@ -1105,6 +1179,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Drop queries when this many are in flight (0 = never drop)")
     p.add_argument("--timeout", type=float, default=0,
                    help="Cancel a query after N seconds (0 = no timeout)")
+    p.add_argument("--drain-timeout", type=parse_duration, default=120,
+                   help="How long to wait for in-flight queries once the "
+                        "pattern is done or the run is stopped, e.g. 60s, 5m. "
+                        "Past this they are cancelled and recorded as "
+                        "abandoned, so a query wedged in the driver cannot "
+                        "hang the process (0 = wait forever)")
     p.add_argument("--seed", type=int, default=42, help="RNG seed")
     p.add_argument("-o", "--out", default="results.csv", help="Per-query results CSV")
     p.add_argument("--log-file", help="Also write the per-second log to this file")
@@ -1208,8 +1288,31 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     runner = WorkloadRunner(engine, queries, timeline, args)
 
+    interrupts = {"count": 0}
+
     def _handle_signal(signum, frame):  # noqa: ARG001
-        runner._stop.set()
+        interrupts["count"] += 1
+        if interrupts["count"] == 1:
+            runner._stop.set()
+            sys.stderr.write(
+                "\n! stopping -- no new queries will be fired. In-flight "
+                "queries get up to %s to finish; Ctrl-C again to abandon them "
+                "now.\n" % format_duration(args.drain_timeout or 0)
+            )
+            sys.stderr.flush()
+            return
+        if interrupts["count"] == 2:
+            # The first one did not get us out, which means a query is wedged
+            # in the driver. Stop waiting on it and let main() write what it
+            # has; the engine is asked to cancel on the way past.
+            runner._stop_hard.set()
+            sys.stderr.write("\n! abandoning in-flight queries.\n")
+            sys.stderr.flush()
+            return
+        # Third: leave now, results or not.
+        sys.stderr.write("\n! forced exit.\n")
+        sys.stderr.flush()
+        os._exit(130)
 
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
@@ -1228,7 +1331,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         print("No queries were executed.")
 
-    return 1 if any(r.status != "ok" for r in runner.results) else 0
+    exit_code = 1 if any(r.status != "ok" for r in runner.results) else 0
+    if runner.abandoned:
+        print("! %d quer%s abandoned mid-flight -- exiting without waiting."
+              % (runner.abandoned, "y" if runner.abandoned == 1 else "ies"))
+        sys.stdout.flush()
+        sys.stderr.flush()
+        # Those worker threads are non-daemon and still parked in the driver.
+        # A normal return would let the interpreter join them on the way out
+        # and hang the process, which is the failure this whole path exists
+        # to prevent.
+        os._exit(exit_code or 1)
+    return exit_code
 
 
 if __name__ == "__main__":
