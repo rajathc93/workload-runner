@@ -1,0 +1,10 @@
+.venv/
+.env
+results*.csv
+__pycache__/
+
+# IDE
+.idea/
+
+# Run artifacts: per-second logs from actual runs
+*.log

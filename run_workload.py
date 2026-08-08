@@ -1,0 +1,1235 @@
+#!/usr/bin/env python3
+"""
+Variable-rate SQL workload generator.
+
+Reads an arrival pattern from a CSV (second -> number of queries to fire in that
+second) and a pool of SQL statements from a CSV (query_alias, query), then drives
+that exact arrival pattern against an engine. If the pattern asks for more
+queries than the file holds, the query pool is looped.
+
+Open-loop generator: queries are fired on schedule regardless of whether earlier
+ones have finished, so a slow engine shows up as latency and backlog rather than
+as a silently reduced request rate.
+
+Usage:
+    python run_workload.py --workload workload.csv --queries queries.csv
+    python run_workload.py -w workload.csv -q queries.csv --dry-run
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import io
+import os
+import random
+import signal
+import statistics
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Callable, Iterable, List, Optional, Sequence, Tuple
+
+# --------------------------------------------------------------------------- #
+# Config
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class EngineConfig:
+    host: str = ""
+    port: int = 443
+    username: str = ""
+    password: str = ""
+    catalog: Optional[str] = None
+    database: Optional[str] = None
+    cluster_name: Optional[str] = None
+    secure: bool = True
+    auto_resume: bool = True
+
+    def validate(self) -> None:
+        missing = [
+            name
+            for name in ("host", "username", "password")
+            if not getattr(self, name)
+        ]
+        if missing:
+            raise SystemExit(
+                "Missing engine credentials: %s\n"
+                "Set them in .env / environment (E6_HOST, E6_USER, E6_TOKEN, ...) "
+                "or pass --host/--user/--token. Use --dry-run to test the "
+                "workload pattern without an engine." % ", ".join(missing)
+            )
+
+
+@dataclass
+class DatabricksConfig:
+    host: str = ""          # adb-xxx.azuredatabricks.net / dbc-xxx.cloud.databricks.com
+    http_path: str = ""     # /sql/1.0/warehouses/<id>
+    token: str = ""
+    catalog: Optional[str] = None
+    schema: Optional[str] = None
+    # Result caching is off by default: a cached result returns in milliseconds
+    # without touching the warehouse, which would make a load test meaningless.
+    use_cached_result: bool = False
+
+    def session_configuration(self) -> dict:
+        return {"use_cached_result": "true" if self.use_cached_result else "false"}
+
+    def validate(self) -> None:
+        missing = [
+            name
+            for name in ("host", "http_path", "token")
+            if not getattr(self, name)
+        ]
+        if missing:
+            raise SystemExit(
+                "Missing Databricks credentials: %s\n"
+                "Set them in .env / environment (DATABRICKS_HOST, "
+                "DATABRICKS_HTTP_PATH, DATABRICKS_TOKEN, ...) or pass "
+                "--dbx-host/--dbx-http-path/--dbx-token." % ", ".join(missing)
+            )
+
+
+@dataclass
+class Query:
+    index: int
+    name: str
+    sql: str
+
+
+@dataclass
+class Result:
+    seq: int
+    cycle: int
+    second: int
+    query_index: int
+    query_name: str
+    scheduled: float          # offset from t0 the query was *meant* to fire
+    submitted: float          # offset it was handed to the pool
+    started: float            # offset a worker actually began executing
+    finished: float
+    status: str = "pending"   # ok | error | dropped
+    rows: int = 0
+    query_id: str = ""
+    error: str = ""
+
+    @property
+    def latency(self) -> float:
+        return self.finished - self.started
+
+    @property
+    def lag(self) -> float:
+        """How late the query started vs. when the pattern wanted it."""
+        return self.started - self.scheduled
+
+
+# --------------------------------------------------------------------------- #
+# Input parsing
+# --------------------------------------------------------------------------- #
+
+
+def load_env_file(path: str) -> None:
+    """Minimal .env loader. Existing environment variables win."""
+    if not os.path.isfile(path):
+        return
+    with open(path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip().strip("'\"")
+            os.environ.setdefault(key, value)
+
+
+def parse_workload_csv(path: str) -> List[Tuple[int, int]]:
+    """
+    Parse the arrival pattern.
+
+    Accepts two columns -- second, queries -- with or without a header, comma or
+    whitespace separated. Duplicate seconds are summed; gaps in the second
+    column are honoured as idle seconds.
+    """
+    rows: List[Tuple[int, int]] = []
+    with open(path, "r", encoding="utf-8-sig", newline="") as fh:
+        text = fh.read()
+
+    # Sniff the separator: fall back to whitespace splitting for "1   10" files.
+    use_csv = "," in text.splitlines()[0] if text.strip() else True
+    reader: Iterable[Sequence[str]]
+    if use_csv:
+        reader = list(csv.reader(text.splitlines()))
+    else:
+        reader = [line.split() for line in text.splitlines()]
+
+    for lineno, row in enumerate(reader, start=1):
+        cells = [c.strip() for c in row if c is not None and c.strip() != ""]
+        if len(cells) < 2 or cells[0].startswith("#"):
+            continue
+        try:
+            second = int(float(cells[0]))
+            count = int(float(cells[1]))
+        except ValueError:
+            if lineno == 1:
+                continue  # header row
+            raise SystemExit(
+                "%s:%d: cannot parse '%s' as (second, queries)"
+                % (path, lineno, ",".join(cells))
+            )
+        if count < 0:
+            raise SystemExit("%s:%d: query count cannot be negative" % (path, lineno))
+        rows.append((second, count))
+
+    if not rows:
+        raise SystemExit("%s: no usable (second, queries) rows found" % path)
+
+    merged: dict = {}
+    for second, count in rows:
+        merged[second] = merged.get(second, 0) + count
+    return sorted(merged.items())
+
+
+def _alias_and_query_columns(header: Sequence[str]) -> Optional[Tuple[int, int]]:
+    """Locate the alias/query columns in a header row, or None if it isn't one."""
+    names = [c.strip().lower().replace(" ", "_") for c in header]
+    alias_col = next(
+        (i for i, c in enumerate(names) if c in ("query_alias", "alias", "name",
+                                                 "query_name")),
+        None,
+    )
+    query_col = next(
+        (i for i, c in enumerate(names) if c in ("query", "sql", "query_text",
+                                                 "query_sql")),
+        None,
+    )
+    if alias_col is None or query_col is None or alias_col == query_col:
+        return None
+    return alias_col, query_col
+
+
+def load_queries(path: str) -> List[Query]:
+    """
+    Load the query pool from a CSV with `query_alias` and `query` columns.
+
+    The header names the columns, so their order doesn't matter and extra
+    columns are ignored. A file with no recognisable header is read positionally
+    as (alias, query). Multi-line SQL is supported as long as the cell is quoted,
+    which is what any CSV writer does by default.
+
+    Tab-separated files are detected and read too, since SQL pasted out of a
+    spreadsheet arrives that way and is full of unquoted commas.
+    """
+    with open(path, "r", encoding="utf-8-sig", newline="") as fh:
+        text = fh.read()
+
+    first = text.splitlines()[0] if text.strip() else ""
+    delimiter = "\t" if first.count("\t") >= 1 and first.count("\t") >= first.count(",") else ","
+    rows = [
+        row
+        for row in csv.reader(io.StringIO(text), delimiter=delimiter)
+        if any(c.strip() for c in row)
+    ]
+
+    if not rows:
+        raise SystemExit("%s: file is empty" % path)
+
+    columns = _alias_and_query_columns(rows[0])
+    if columns is not None:
+        alias_col, query_col = columns
+        rows = rows[1:]
+    else:
+        alias_col, query_col = 0, 1
+
+    queries: List[Query] = []
+    for lineno, row in enumerate(rows, start=2 if columns else 1):
+        if len(row) <= max(alias_col, query_col):
+            raise SystemExit(
+                "%s:%d: expected at least %d columns (query_alias, query), got %d"
+                % (path, lineno, max(alias_col, query_col) + 1, len(row))
+            )
+        sql = row[query_col].strip().rstrip(";").strip()
+        if not sql:
+            continue
+        idx = len(queries)
+        alias = row[alias_col].strip()[:60]
+        queries.append(Query(index=idx, name=alias or "q%d" % idx, sql=sql))
+
+    if not queries:
+        raise SystemExit("%s: no queries found" % path)
+    return queries
+
+
+# --------------------------------------------------------------------------- #
+# Engines
+# --------------------------------------------------------------------------- #
+
+
+class DryRunEngine:
+    """Simulates an engine so the arrival pattern can be verified offline."""
+
+    name = "dry-run"
+
+    def __init__(self, min_ms: int = 50, max_ms: int = 400) -> None:
+        self._min_ms, self._max_ms = min_ms, max_ms
+        self._rand = random.Random(7)
+        self._lock = threading.Lock()
+
+    def warmup(self, count: int) -> None:  # pragma: no cover - nothing to warm
+        pass
+
+    def run(self, query: Query, fetch: str, timeout: Optional[float]):
+        with self._lock:
+            delay = self._rand.uniform(self._min_ms, self._max_ms) / 1000.0
+        time.sleep(delay)
+        return {"rows": self._rand.randint(0, 1000), "query_id": "dry-%d" % query.index}
+
+    def close(self) -> None:
+        pass
+
+
+class PooledEngine:
+    """
+    Shared connection-pool machinery for the real engine drivers.
+
+    Connections are borrowed per query and returned afterwards, so measured
+    latency is query time rather than connection setup, and the pool can be
+    filled in advance with --prewarm. A connection that raises is closed and
+    dropped from the pool instead of being handed to the next query.
+
+    Subclasses supply _connect() and run().
+    """
+
+    name = "pooled"
+
+    def __init__(self, max_connections: int) -> None:
+        import queue  # noqa: PLC0415 - local to keep the module import list small
+
+        self._queue_mod = queue
+        self._max = max(1, max_connections)
+        self._pool = queue.LifoQueue()
+        self._created = 0
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def _connect(self):
+        """Return a (connection, cursor) pair ready to execute queries."""
+        raise NotImplementedError
+
+    def run(self, query: Query, fetch: str, timeout: Optional[float]):
+        raise NotImplementedError
+
+    def _new_handle(self):
+        """Create a connection, honouring the pool ceiling."""
+        with self._lock:
+            if self._created >= self._max:
+                return None
+            self._created += 1
+        try:
+            return self._connect()
+        except BaseException:
+            with self._lock:
+                self._created -= 1
+            raise
+
+    def _acquire(self):
+        while True:
+            try:
+                return self._pool.get_nowait()
+            except self._queue_mod.Empty:
+                pass
+            handle = self._new_handle()
+            if handle is not None:
+                return handle
+            # At the ceiling: wait for a query to hand one back. The timeout
+            # re-checks the ceiling in case a broken connection freed a slot.
+            try:
+                return self._pool.get(timeout=0.25)
+            except self._queue_mod.Empty:
+                continue
+
+    def _release(self, handle, healthy: bool) -> None:
+        if healthy and not self._closed:
+            self._pool.put(handle)
+            return
+        conn, _ = handle
+        with self._lock:
+            self._created -= 1
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def warmup(self, count: int) -> None:
+        """Fill the pool with `count` connections so the first second isn't skewed."""
+        count = min(count, self._max)
+        if count <= 0:
+            return
+        errors: List[BaseException] = []
+
+        def _open():
+            try:
+                handle = self._new_handle()
+                if handle is not None:
+                    self._pool.put(handle)
+            except BaseException as exc:  # noqa: BLE001 - re-raised to caller
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_open, daemon=True) for _ in range(count)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=180)
+        if errors:
+            raise errors[0]
+
+    @staticmethod
+    def _cancel(cursor) -> None:
+        try:
+            cursor.cancel()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        self._closed = True
+        while True:
+            try:
+                conn, _ = self._pool.get_nowait()
+            except self._queue_mod.Empty:
+                return
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+class E6DataEngine(PooledEngine):
+    """e6data driver."""
+
+    name = "e6data"
+
+    def __init__(self, config: EngineConfig, max_connections: int) -> None:
+        super().__init__(max_connections)
+
+        from e6data_python_connector import Connection  # noqa: PLC0415
+
+        self._Connection = Connection
+        self._cfg = config
+
+    def _connect(self):
+        cfg = self._cfg
+        conn = self._Connection(
+            host=cfg.host,
+            port=cfg.port,
+            username=cfg.username,
+            password=cfg.password,
+            catalog=cfg.catalog,
+            database=cfg.database,
+            cluster_name=cfg.cluster_name,
+            secure=cfg.secure,
+            auto_resume=cfg.auto_resume,
+        )
+        cursor = conn.cursor(catalog_name=cfg.catalog, db_name=cfg.database)
+        # The driver authenticates lazily: the gRPC channel and session are
+        # otherwise built inside the first query, whose latency then includes
+        # the setup. Touching the property does that work here instead.
+        conn.get_session_id
+        return conn, cursor
+
+    def run(self, query: Query, fetch: str, timeout: Optional[float]):
+        conn, cursor = handle = self._acquire()
+        watchdog = None
+        if timeout:
+            watchdog = threading.Timer(timeout, self._cancel, args=(cursor,))
+            watchdog.daemon = True
+            watchdog.start()
+        healthy = False
+        try:
+            query_id = cursor.execute(query.sql)
+            rows = 0
+            if fetch == "all":
+                # fetchall_buffer() yields batches of rows, not individual rows.
+                rows = sum(len(batch) for batch in cursor.fetchall_buffer())
+            elif fetch == "one":
+                cursor.fetchone()
+                rows = 1
+            try:
+                rows = rows or int(cursor.rowcount or 0)
+            except Exception:
+                pass
+            healthy = True
+            return {"rows": max(rows, 0), "query_id": str(query_id or "")}
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
+            if healthy:
+                try:
+                    cursor.clear()
+                except Exception:
+                    healthy = False
+            self._release(handle, healthy)
+
+
+class DatabricksEngine(PooledEngine):
+    """
+    Databricks SQL warehouse driver.
+
+    Rows are drained with fetchmany() rather than fetchall() so a large result
+    set is counted without being materialised in memory all at once.
+    """
+
+    name = "databricks"
+
+    def __init__(self, config: "DatabricksConfig", max_connections: int,
+                 arraysize: int = 10000) -> None:
+        super().__init__(max_connections)
+
+        from databricks import sql  # noqa: PLC0415
+
+        self._sql = sql
+        self._cfg = config
+        self._arraysize = arraysize
+
+    def _connect(self):
+        cfg = self._cfg
+        conn = self._sql.connect(
+            server_hostname=cfg.host,
+            http_path=cfg.http_path,
+            access_token=cfg.token,
+            catalog=cfg.catalog,
+            schema=cfg.schema,
+            session_configuration=cfg.session_configuration(),
+        )
+        return conn, conn.cursor()
+
+    def run(self, query: Query, fetch: str, timeout: Optional[float]):
+        conn, cursor = handle = self._acquire()
+        watchdog = None
+        if timeout:
+            watchdog = threading.Timer(timeout, self._cancel, args=(cursor,))
+            watchdog.daemon = True
+            watchdog.start()
+        healthy = False
+        try:
+            cursor.execute(query.sql)
+            rows = 0
+            if fetch == "all":
+                while True:
+                    batch = cursor.fetchmany(self._arraysize)
+                    if not batch:
+                        break
+                    rows += len(batch)
+            elif fetch == "one":
+                cursor.fetchone()
+                rows = 1
+            healthy = True
+            return {"rows": rows, "query_id": str(getattr(cursor, "query_id", "") or "")}
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
+            self._release(handle, healthy)
+
+
+# --------------------------------------------------------------------------- #
+# Runner
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class Stats:
+    submitted: int = 0        # handed to the pool by the scheduler, on pattern
+    started: int = 0          # a worker actually began executing
+    completed: int = 0
+    failed: int = 0
+    dropped: int = 0
+    inflight: int = 0
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+_DURATION_UNITS = {"s": 1, "m": 60, "h": 3600}
+
+
+def parse_duration(text: str) -> float:
+    """Parse a run length: '300' (seconds), '90s', '5m', '1h30m'."""
+    raw = str(text).strip().lower()
+    try:
+        seconds = float(raw)  # a bare number is seconds
+    except ValueError:
+        seconds, digits = 0.0, ""
+        for ch in raw:
+            if ch.isdigit() or ch == ".":
+                digits += ch
+                continue
+            if ch not in _DURATION_UNITS or not digits:
+                raise argparse.ArgumentTypeError(
+                    "cannot parse '%s' as a duration; use 300, 90s, 5m or 1h30m"
+                    % text
+                )
+            seconds += float(digits) * _DURATION_UNITS[ch]
+            digits = ""
+        if digits:
+            raise argparse.ArgumentTypeError(
+                "'%s' ends in a number with no unit; use s, m or h" % text
+            )
+    if seconds < 0:
+        raise argparse.ArgumentTypeError("duration cannot be negative")
+    return seconds
+
+
+def format_duration(seconds: float) -> str:
+    if seconds >= 3600:
+        return "%gh%02dm" % (seconds // 3600, (seconds % 3600) // 60)
+    if seconds >= 60:
+        return "%gm%02ds" % (seconds // 60, seconds % 60)
+    return "%gs" % seconds
+
+
+def _clock(ts: Optional[float] = None) -> str:
+    """Local wall-clock stamp, for correlating a run with engine-side history."""
+    return time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(ts))
+
+
+class WorkloadRunner:
+    def __init__(self, engine, queries: List[Query], timeline, args) -> None:
+        self.engine = engine
+        self.queries = queries
+        self.timeline = timeline
+        self.args = args
+        self.results: List[Result] = []
+        self.stats = Stats()
+        self._results_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._seq = 0
+        self._seq_lock = threading.Lock()
+        self._fired = 0  # only touched by the scheduler thread
+        self._rand = random.Random(args.seed)
+        self.t0 = 0.0
+        # Kept for the per-second log, so each tick can show what the pattern
+        # asked for next to what actually happened. None in sequential mode,
+        # where there is no arrival pattern to compare against.
+        if timeline:
+            self._base_second = timeline[0][0]
+            self._cycle_len = timeline[-1][0] - timeline[0][0] + 1
+            self._timeline_map = dict(timeline)
+        else:
+            self._base_second = 0
+            self._cycle_len = 1
+            self._timeline_map = {}
+        self._log_fh = None
+        self._wall_start: Optional[float] = None
+
+    # -- scheduling --------------------------------------------------------- #
+
+    def _arrival_offsets(self, count: int) -> List[float]:
+        """Sub-second offsets at which the `count` queries of a second fire."""
+        if count <= 0:
+            return []
+        mode = self.args.arrival
+        if mode == "burst":
+            return [0.0] * count
+        if mode == "poisson":
+            offsets, clock = [], 0.0
+            for _ in range(count):
+                clock += self._rand.expovariate(count)
+                if clock >= 1.0:
+                    break
+                offsets.append(clock)
+            # Keep the count exact: any tail that overflowed the second is
+            # spread over the remainder rather than dropped.
+            while len(offsets) < count:
+                offsets.append(self._rand.uniform(0.0, 1.0))
+            return sorted(offsets)
+        return [i / count for i in range(count)]  # even
+
+    def _out_of_time(self) -> bool:
+        """
+        True once --duration has elapsed.
+
+        The deadline gates the *start* of a query: whatever is already running
+        is left to finish, so the last measurement is a whole query rather than
+        a truncated one.
+        """
+        if not self.args.duration:
+            return False
+        return (time.monotonic() - self.t0) >= self.args.duration
+
+    def _next_query(self) -> Query:
+        if self.args.order == "random":
+            return self._rand.choice(self.queries)
+        with self._seq_lock:
+            idx = self._seq
+            self._seq += 1
+        return self.queries[idx % len(self.queries)]
+
+    def _sleep_until(self, offset: float) -> bool:
+        """Sleep until t0+offset. Returns False if the run was stopped."""
+        while not self._stop.is_set():
+            remaining = (self.t0 + offset) - time.monotonic()
+            if remaining <= 0:
+                return True
+            self._stop.wait(min(remaining, 0.25))
+        return False
+
+    # -- execution ---------------------------------------------------------- #
+
+    def _execute(self, result: Result, query: Query) -> None:
+        result.started = time.monotonic() - self.t0
+        with self.stats.lock:
+            self.stats.started += 1
+        try:
+            payload = self.engine.run(query, self.args.fetch, self.args.timeout)
+            result.status = "ok"
+            result.rows = payload.get("rows", 0)
+            result.query_id = payload.get("query_id", "")
+        except BaseException as exc:  # noqa: BLE001 - recorded per query
+            result.status = "error"
+            result.error = ("%s: %s" % (type(exc).__name__, exc)).replace("\n", " ")[:300]
+        finally:
+            result.finished = time.monotonic() - self.t0
+            with self.stats.lock:
+                self.stats.inflight -= 1
+                self.stats.completed += 1
+                if result.status != "ok":
+                    self.stats.failed += 1
+            with self._results_lock:
+                self.results.append(result)
+
+    def _submit(self, pool: ThreadPoolExecutor, result: Result, query: Query) -> None:
+        with self.stats.lock:
+            if self.args.max_inflight and self.stats.inflight >= self.args.max_inflight:
+                self.stats.dropped += 1
+                result.status = "dropped"
+                result.started = result.finished = result.submitted
+                with self._results_lock:
+                    self.results.append(result)
+                return
+            self.stats.inflight += 1
+            self.stats.submitted += 1
+        pool.submit(self._execute, result, query)
+
+    # -- reporting ---------------------------------------------------------- #
+
+    def _emit(self, line: str) -> None:
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+        if self._log_fh is not None:
+            self._log_fh.write(line + "\n")
+            self._log_fh.flush()
+
+    def _emit_run_start(self, mode: str) -> None:
+        """Stamp the log with when the run began, in wall-clock time."""
+        self._wall_start = time.time()
+        self._emit("# run start : %s | mode=%s | engine=%s | queries=%d"
+                   % (_clock(self._wall_start), mode, self.engine.name,
+                      len(self.queries)))
+
+    def _emit_run_end(self) -> None:
+        end = time.time()
+        self._emit("# run end   : %s | elapsed %.1fs"
+                   % (_clock(end), end - (self._wall_start or end)))
+
+    def _pattern_target(self, tick: int) -> Optional[int]:
+        """What the pattern asked for in the tick-th second (1-based) of the run."""
+        if not self._timeline_map:
+            return None
+        idx = tick - 1
+        if self.args.repeat and idx >= self._cycle_len * self.args.repeat:
+            return None
+        return self._timeline_map.get(self._base_second + (idx % self._cycle_len), 0)
+
+    def _sleep_until_tick(self, tick: int) -> bool:
+        """Sleep to t0+tick seconds so the buckets don't drift. False if stopped."""
+        while True:
+            remaining = (self.t0 + tick) - time.monotonic()
+            if remaining <= 0:
+                return True
+            if self._stop.wait(min(remaining, 0.25)):
+                return False
+
+    def _reporter(self) -> None:
+        # Per-second log. `fired` is what the scheduler put on the wire on
+        # pattern; `started` is what a worker actually began. The two diverge
+        # exactly when the worker pool is the bottleneck rather than the engine.
+        self._emit(
+            "   t  target   fired  started    done  inflight  fail  drop   avg_ms"
+        )
+        prev_fired = prev_started = prev_done = 0
+        seen = 0
+        tick = 0
+        while not self._stop.is_set():
+            tick += 1
+            if not self._sleep_until_tick(tick):
+                return
+            with self.stats.lock:
+                fired, started = self.stats.submitted + self.stats.dropped, self.stats.started
+                done, failed = self.stats.completed, self.stats.failed
+                inflight, dropped = self.stats.inflight, self.stats.dropped
+            with self._results_lock:
+                fresh = self.results[seen:]
+                seen = len(self.results)
+            lat = [r.latency * 1000 for r in fresh if r.status == "ok"]
+            target = self._pattern_target(tick)
+            self._emit(
+                "%4d  %6s  %6d  %7d  %6d  %8d  %4d  %4d  %7.0f"
+                % (
+                    tick,
+                    "-" if target is None else target,
+                    fired - prev_fired,
+                    started - prev_started,
+                    done - prev_done,
+                    inflight,
+                    failed,
+                    dropped,
+                    sum(lat) / len(lat) if lat else 0.0,
+                )
+            )
+            prev_fired, prev_started, prev_done = fired, started, done
+
+    # -- main loop ---------------------------------------------------------- #
+
+    def _run_sequential(self) -> None:
+        """
+        One query at a time, start to finish, no arrival pattern and no pool.
+
+        This is the baseline the pattern runs should be read against: with a
+        single query in flight there is no queueing on either side, so the
+        latency recorded here is the engine's actual service time.
+        """
+        args = self.args
+        passes = args.repeat or 0
+        print(
+            "Sequential: %d quer%s in the pool, %s pass(es), concurrency 1%s"
+            % (len(self.queries), "y" if len(self.queries) == 1 else "ies",
+               passes if passes else "unlimited",
+               ", stopping after %s" % format_duration(args.duration)
+               if args.duration else "")
+        )
+        print("Engine: %s | order=%s | fetch=%s"
+              % (self.engine.name, args.order, args.fetch))
+        if args.fetch != "all":
+            print("  ! --fetch %s returns before the result set is drained, so "
+                  "the next query can start while this one is still streaming. "
+                  "Use --fetch all for a true one-at-a-time run." % args.fetch)
+
+        # The connection is opened before the clock starts: with one query in
+        # flight there is nothing to hide setup behind, so an unwarmed pool
+        # would charge connection time to the first query's latency.
+        if self.engine.name != "dry-run":
+            print("Opening 1 connection...")
+            opened = time.monotonic()
+            self.engine.warmup(1)
+            print("Connection ready in %.1fs" % (time.monotonic() - opened))
+
+        reporter = threading.Thread(target=self._reporter, daemon=True)
+        self._emit_run_start("sequential")
+        self.t0 = time.monotonic()
+        reporter.start()
+        print("Starting sequential run. Ctrl-C to stop early.\n")
+
+        cycle = 0
+        try:
+            while not self._stop.is_set():
+                if passes and cycle >= passes:
+                    break
+                for position in range(len(self.queries)):
+                    if self._stop.is_set() or self._out_of_time():
+                        break
+                    query = self._next_query()
+                    now = time.monotonic() - self.t0
+                    self._fired += 1
+                    result = Result(
+                        seq=self._fired,
+                        cycle=cycle,
+                        second=position,
+                        query_index=query.index,
+                        query_name=query.name,
+                        scheduled=now,   # no schedule to miss: lag is 0 by construction
+                        submitted=now,
+                        started=now,
+                        finished=now,
+                    )
+                    with self.stats.lock:
+                        self.stats.inflight += 1
+                        self.stats.submitted += 1
+                    self._execute(result, query)
+                if self._out_of_time():
+                    print("\nReached --duration %s after %d quer%s."
+                          % (format_duration(args.duration), self._fired,
+                             "y" if self._fired == 1 else "ies"))
+                    break
+                cycle += 1
+        except KeyboardInterrupt:
+            self._stop.set()
+            print("\nInterrupted.")
+
+        self._stop.set()
+        reporter.join(timeout=2)
+        self._emit_run_end()
+        if self._log_fh is not None:
+            self._log_fh.close()
+            self._log_fh = None
+
+    def run(self) -> None:
+        args = self.args
+
+        if args.log_file:
+            self._log_fh = open(args.log_file, "w", encoding="utf-8")
+            print("Per-second log: %s" % args.log_file)
+
+        if args.sequential:
+            self._run_sequential()
+            return
+
+        cycle_len = self.timeline[-1][0] - self.timeline[0][0] + 1
+        base_second = self.timeline[0][0]
+        total_per_cycle = sum(c for _, c in self.timeline)
+
+        print(
+            "Pattern: %d second(s)/cycle, %d queries/cycle, peak %d qps, "
+            "%d SQL statement(s) in pool"
+            % (
+                cycle_len,
+                total_per_cycle,
+                max(c for _, c in self.timeline),
+                len(self.queries),
+            )
+        )
+        print(
+            "Engine: %s | arrival=%s | order=%s | fetch=%s | workers=%d"
+            % (self.engine.name, args.arrival, args.order, args.fetch, args.workers)
+        )
+
+        if args.prewarm:
+            print("Opening %d connection(s)..." % args.prewarm)
+            started = time.monotonic()
+            self.engine.warmup(args.prewarm)
+            print("Connections ready in %.1fs" % (time.monotonic() - started))
+
+        pool = ThreadPoolExecutor(max_workers=args.workers, thread_name_prefix="wl")
+        reporter = threading.Thread(target=self._reporter, daemon=True)
+
+        self._emit_run_start("pattern")
+        self.t0 = time.monotonic()
+        reporter.start()
+        print("Starting workload. Ctrl-C to stop early.\n")
+
+        cycle = 0
+        try:
+            while not self._stop.is_set():
+                if args.repeat and cycle >= args.repeat:
+                    break
+                cycle_start = cycle * cycle_len
+                for second, count in self.timeline:
+                    if self._stop.is_set() or self._out_of_time():
+                        break
+                    sec_offset = cycle_start + (second - base_second)
+                    for frac in self._arrival_offsets(count):
+                        scheduled = sec_offset + frac
+                        if not self._sleep_until(scheduled):
+                            break
+                        if self._out_of_time():
+                            break
+                        query = self._next_query()
+                        now = time.monotonic() - self.t0
+                        self._fired += 1
+                        self._submit(
+                            pool,
+                            Result(
+                                seq=self._fired,
+                                cycle=cycle,
+                                second=second,
+                                query_index=query.index,
+                                query_name=query.name,
+                                scheduled=scheduled,
+                                submitted=now,
+                                started=now,
+                                finished=now,
+                            ),
+                            query,
+                        )
+                    if count == 0 and not self._sleep_until(sec_offset + 1):
+                        break
+                if self._out_of_time():
+                    print("\nReached --duration %s after %d quer%s."
+                          % (format_duration(args.duration), self._fired,
+                             "y" if self._fired == 1 else "ies"))
+                    break
+                cycle += 1
+        except KeyboardInterrupt:
+            self._stop.set()
+            print("\nInterrupted -- waiting for in-flight queries...")
+
+        if not self._stop.is_set():
+            print("\nPattern complete -- draining %d in-flight quer%s..."
+                  % (self.stats.inflight, "y" if self.stats.inflight == 1 else "ies"))
+        pool.shutdown(wait=True)
+        self._stop.set()
+        reporter.join(timeout=2)
+        self._emit_run_end()
+        if self._log_fh is not None:
+            self._log_fh.close()
+            self._log_fh = None
+
+
+# --------------------------------------------------------------------------- #
+# Output
+# --------------------------------------------------------------------------- #
+
+
+def percentile(values: Sequence[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    k = (len(ordered) - 1) * pct / 100.0
+    lo, hi = int(k), min(int(k) + 1, len(ordered) - 1)
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * (k - lo)
+
+
+def write_results(path: str, results: List[Result]) -> None:
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(
+            [
+                "seq", "cycle", "second", "query_index", "query_name",
+                "scheduled_s", "submitted_s", "started_s", "finished_s",
+                "lag_ms", "latency_ms", "status", "rows", "query_id", "error",
+            ]
+        )
+        for i, r in enumerate(sorted(results, key=lambda r: r.scheduled)):
+            writer.writerow(
+                [
+                    i, r.cycle, r.second, r.query_index, r.query_name,
+                    "%.4f" % r.scheduled, "%.4f" % r.submitted,
+                    "%.4f" % r.started, "%.4f" % r.finished,
+                    "%.1f" % (r.lag * 1000), "%.1f" % (r.latency * 1000),
+                    r.status, r.rows, r.query_id, r.error,
+                ]
+            )
+
+
+def print_summary(results: List[Result], wall: float) -> None:
+    total = len(results)
+    ok = [r for r in results if r.status == "ok"]
+    failed = [r for r in results if r.status == "error"]
+    dropped = [r for r in results if r.status == "dropped"]
+    latencies = [r.latency * 1000 for r in ok]
+    lags = [r.lag * 1000 for r in ok]
+
+    print("=" * 68)
+    print("SUMMARY")
+    print("=" * 68)
+    print("Wall clock          : %.1fs" % wall)
+    print("Queries fired       : %d" % total)
+    print("  succeeded         : %d (%.1f%%)"
+          % (len(ok), 100.0 * len(ok) / total if total else 0.0))
+    print("  failed            : %d" % len(failed))
+    if dropped:
+        print("  dropped (backlog) : %d" % len(dropped))
+    print("Throughput          : %.2f queries/s completed" % (len(ok) / wall if wall else 0))
+
+    if latencies:
+        print("\nLatency (ms)        : min %.0f | p50 %.0f | p90 %.0f | p95 %.0f | "
+              "p99 %.0f | max %.0f"
+              % (min(latencies), percentile(latencies, 50), percentile(latencies, 90),
+                 percentile(latencies, 95), percentile(latencies, 99), max(latencies)))
+        print("Mean / stdev        : %.0f / %.0f"
+              % (statistics.mean(latencies),
+                 statistics.pstdev(latencies) if len(latencies) > 1 else 0.0))
+        print("Schedule lag (ms)   : p50 %.0f | p95 %.0f | max %.0f"
+              % (percentile(lags, 50), percentile(lags, 95), max(lags)))
+        if percentile(lags, 95) > 1000:
+            print("  ! p95 lag > 1s -- the engine or worker pool could not keep up "
+                  "with the requested rate; raise --workers or lower the pattern.")
+
+    if ok:
+        print("\nPer-query breakdown")
+        print("  %-28s %6s %8s %8s %8s" % ("query", "count", "p50 ms", "p95 ms", "max ms"))
+        by_query: dict = {}
+        for r in ok:
+            by_query.setdefault((r.query_index, r.query_name), []).append(r.latency * 1000)
+        for (idx, name), lat in sorted(by_query.items()):
+            label = ("[%d] %s" % (idx, name))[:28]
+            print("  %-28s %6d %8.0f %8.0f %8.0f"
+                  % (label, len(lat), percentile(lat, 50), percentile(lat, 95), max(lat)))
+
+    if failed:
+        print("\nTop errors")
+        counts: dict = {}
+        for r in failed:
+            counts[r.error[:120]] = counts.get(r.error[:120], 0) + 1
+        for msg, n in sorted(counts.items(), key=lambda kv: -kv[1])[:5]:
+            print("  %4dx %s" % (n, msg))
+    print("=" * 68)
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Run SQL queries against an engine following a "
+                    "second-by-second arrival pattern.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("--sequential", action="store_true",
+                   help="Run the queries one at a time instead of following an "
+                        "arrival pattern; --workload is ignored. Concurrency 1, "
+                        "so latency is the engine's service time with no queueing")
+    p.add_argument("-w", "--workload", default="workload.csv",
+                   help="CSV of 'second,queries' rows (ignored with --sequential)")
+    p.add_argument("-q", "--queries", default="queries.csv",
+                   help="CSV of 'query_alias,query' rows")
+    p.add_argument("--repeat", type=int, default=None,
+                   help="Repeat the whole pattern N times (0 = forever). "
+                        "Default 1, or unlimited when --duration is set")
+    p.add_argument("--duration", type=parse_duration, default=0,
+                   help="Stop starting new queries after this long -- 300, 90s, "
+                        "5m, 1h30m (0 = no limit). Whatever is already running "
+                        "is allowed to finish")
+    p.add_argument("--arrival", choices=("even", "burst", "poisson"), default="even",
+                   help="How the queries of a second are spread within it")
+    p.add_argument("--order", choices=("round-robin", "random"), default="round-robin",
+                   help="How queries are picked from the pool")
+    p.add_argument("--fetch", choices=("all", "one", "none"), default="all",
+                   help="How much of the result set to drain")
+    p.add_argument("--workers", type=int, default=128,
+                   help="Max concurrent queries (thread pool size)")
+    p.add_argument("--prewarm", type=int, default=0,
+                   help="Open this many connections before starting")
+    p.add_argument("--max-inflight", type=int, default=0,
+                   help="Drop queries when this many are in flight (0 = never drop)")
+    p.add_argument("--timeout", type=float, default=0,
+                   help="Cancel a query after N seconds (0 = no timeout)")
+    p.add_argument("--seed", type=int, default=42, help="RNG seed")
+    p.add_argument("-o", "--out", default="results.csv", help="Per-query results CSV")
+    p.add_argument("--log-file", help="Also write the per-second log to this file")
+    p.add_argument("--engine", choices=("e6data", "databricks", "dry-run"),
+                   default="e6data", help="Which engine to run the workload against")
+    p.add_argument("--dry-run", action="store_true",
+                   help="Shorthand for --engine dry-run (no connection, no credentials)")
+    p.add_argument("--env-file", default=".env", help="File to load env vars from")
+
+    g = p.add_argument_group("e6data connection (falls back to env vars)")
+    g.add_argument("--host", help="E6_HOST")
+    g.add_argument("--port", type=int, help="E6_PORT (default 443)")
+    g.add_argument("--user", help="E6_USER")
+    g.add_argument("--token", help="E6_TOKEN")
+    g.add_argument("--catalog", help="E6_CATALOG")
+    g.add_argument("--database", help="E6_DATABASE")
+    g.add_argument("--cluster", help="E6_CLUSTER")
+    g.add_argument("--insecure", action="store_true", help="Disable TLS")
+
+    d = p.add_argument_group("Databricks connection (falls back to env vars)")
+    d.add_argument("--dbx-host", help="DATABRICKS_HOST (server hostname, no scheme)")
+    d.add_argument("--dbx-http-path", help="DATABRICKS_HTTP_PATH")
+    d.add_argument("--dbx-token", help="DATABRICKS_TOKEN")
+    d.add_argument("--dbx-catalog", help="DATABRICKS_CATALOG")
+    d.add_argument("--dbx-schema", help="DATABRICKS_SCHEMA")
+    d.add_argument("--dbx-use-cached-result", action="store_true",
+                   help="Allow Databricks result caching (off by default, since "
+                        "cached results bypass the warehouse entirely)")
+    return p
+
+
+def _pick(cli, env, default=None):
+    return cli if cli not in (None, "") else os.getenv(env, default)
+
+
+def databricks_config_from(args) -> DatabricksConfig:
+    host = _pick(args.dbx_host, "DATABRICKS_HOST", "") or ""
+    # Tolerate a pasted URL -- the connector wants a bare hostname.
+    host = host.replace("https://", "").replace("http://", "").rstrip("/")
+    return DatabricksConfig(
+        host=host,
+        http_path=_pick(args.dbx_http_path, "DATABRICKS_HTTP_PATH", "") or "",
+        token=_pick(args.dbx_token, "DATABRICKS_TOKEN", "") or "",
+        catalog=_pick(args.dbx_catalog, "DATABRICKS_CATALOG") or None,
+        schema=_pick(args.dbx_schema, "DATABRICKS_SCHEMA") or None,
+        use_cached_result=args.dbx_use_cached_result,
+    )
+
+
+def engine_config_from(args) -> EngineConfig:
+    pick = _pick
+
+    return EngineConfig(
+        host=pick(args.host, "E6_HOST", "") or "",
+        port=int(pick(args.port, "E6_PORT", 443) or 443),
+        username=pick(args.user, "E6_USER", "") or "",
+        password=pick(args.token, "E6_TOKEN", "") or "",
+        catalog=pick(args.catalog, "E6_CATALOG") or None,
+        database=pick(args.database, "E6_DATABASE") or None,
+        cluster_name=pick(args.cluster, "E6_CLUSTER") or None,
+        secure=not args.insecure,
+    )
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    load_env_file(args.env_file)
+
+    timeline = None if args.sequential else parse_workload_csv(args.workload)
+    queries = load_queries(args.queries)
+    args.timeout = args.timeout or None
+    if args.repeat is None:
+        # A duration-bounded run loops the pool until the clock stops it; the
+        # default single pass would otherwise end the run long before that.
+        args.repeat = 0 if args.duration else 1
+
+    if args.sequential:
+        # One in flight at a time -- a bigger pool would just idle.
+        args.workers = 1
+
+    if args.dry_run:
+        args.engine = "dry-run"
+
+    if args.engine == "dry-run":
+        engine = DryRunEngine()
+    elif args.engine == "databricks":
+        config = databricks_config_from(args)
+        config.validate()
+        engine = DatabricksEngine(config, max_connections=args.workers)
+        print("Connecting to databricks %s%s (catalog=%s, schema=%s, "
+              "use_cached_result=%s)"
+              % (config.host, config.http_path, config.catalog, config.schema,
+                 config.session_configuration()["use_cached_result"]))
+    else:
+        config = engine_config_from(args)
+        config.validate()
+        engine = E6DataEngine(config, max_connections=args.workers)
+        print("Connecting to e6data %s:%d (catalog=%s, database=%s, cluster=%s)"
+              % (config.host, config.port, config.catalog, config.database,
+                 config.cluster_name))
+
+    runner = WorkloadRunner(engine, queries, timeline, args)
+
+    def _handle_signal(signum, frame):  # noqa: ARG001
+        runner._stop.set()
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+
+    started = time.monotonic()
+    try:
+        runner.run()
+    finally:
+        engine.close()
+    wall = time.monotonic() - started
+
+    if runner.results:
+        write_results(args.out, runner.results)
+        print_summary(runner.results, wall)
+        print("Per-query results written to %s" % args.out)
+    else:
+        print("No queries were executed.")
+
+    return 1 if any(r.status != "ok" for r in runner.results) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
