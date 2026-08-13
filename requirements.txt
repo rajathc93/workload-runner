@@ -1,3 +1,9 @@
+# Core: needed for --engine e6data and --dry-run.
 e6data-python-connector>=2.3.15
-databricks-sql-connector>=4.0.0
 pyarrow>=14.0.0
+
+# Optional: only imported when you pass --engine databricks. The 4.x line
+# needs a recent Python, so the floor here is the 2.x series -- everything the
+# runner uses (session_configuration, fetchmany) exists there. Pin higher
+# yourself if you want the newer client.
+databricks-sql-connector>=2.9.0
