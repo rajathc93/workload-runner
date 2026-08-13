@@ -62,7 +62,7 @@ any spreadsheet or `csv` writer does that for you. Tab-separated files are
 detected automatically, which is the easier route for a hand-maintained file.
 Multi-line SQL works inside a quoted cell; a trailing `;` is stripped.
 
-## Two modes
+## Three modes
 
 **Pattern mode** (default) drives the arrival pattern in `workload.csv` open-loop,
 with up to `--workers` queries in flight.
@@ -93,6 +93,27 @@ ends the run. It works in pattern mode too.
 ```bash
 .venv/bin/python run_workload.py --engine e6data --sequential --duration 5m
 ```
+
+**Closed-loop mode** (`--concurrency N`) holds exactly N queries in flight. Each
+slot runs a query start to finish and takes the next one from the pool the
+moment it is free, so a slot coming free — not a clock — is what triggers a
+query. Two finishing together start two. `--workload` is ignored, and the run
+ends when the pool is spent: every query in `queries.csv` runs once, spread
+across the slots.
+
+```bash
+.venv/bin/python run_workload.py --engine e6data --concurrency 2
+```
+
+The difference from pattern mode is which side is fixed. Open-loop fixes the
+rate and lets a backlog build when the engine cannot keep up; closed-loop fixes
+concurrency and **measures** throughput — N / latency — so a slow engine returns
+fewer queries per second rather than piling up work. It cannot wedge the way a
+rate that outruns the engine can.
+
+Note that N is concurrency, not a rate: `--concurrency 2` against 2s queries is
+about 1 q/s, and the rate moves as the engine does. `--duration` loops the pool
+until the clock stops it; `--repeat N` covers the pool N times.
 
 ## Running
 
@@ -182,6 +203,21 @@ All from the `workload-runner` directory. Credentials come from `.env`; add
 A single pass mixes cold and warm behaviour: the first pass over the pool pays
 for cold caches, later passes don't. Use `--repeat 3` and read the later passes
 when you want a stable service-time number.
+
+### Closed loop (exactly N in flight)
+
+```bash
+# 2 queries in flight at all times, one pass over the pool
+.venv/bin/python run_workload.py --engine e6data --concurrency 2 -o results_e6_c2.csv --log-file e6_c2.log
+
+# 8 in flight, looping the pool for 5 minutes
+.venv/bin/python run_workload.py --engine e6data --concurrency 8 --duration 5m -o results_e6_c8.csv
+
+# sweep concurrency to find where throughput stops improving
+for n in 1 2 4 8 16 32; do
+  .venv/bin/python run_workload.py --engine e6data --concurrency $n -o results_c$n.csv
+done
+```
 
 ### Pattern mode (concurrent)
 

@@ -659,6 +659,8 @@ class WorkloadRunner:
         self._wall_start: Optional[float] = None
         self._futures: List = []
         self.abandoned = 0
+        self._issued = 0                      # closed-loop: queries handed out
+        self._issue_lock = threading.Lock()
         # Set by the second Ctrl-C: give up on the drain immediately.
         self._stop_hard = threading.Event()
 
@@ -878,6 +880,136 @@ class WorkloadRunner:
 
     # -- main loop ---------------------------------------------------------- #
 
+    def _run_concurrency(self) -> None:
+        """
+        Closed loop: hold exactly N queries in flight until the pool is spent.
+
+        Each slot runs a query start to finish and immediately takes the next
+        one from a shared cursor, so what triggers a query is a slot coming
+        free rather than a clock. Two finishing together start two.
+
+        The difference from pattern mode is which side is fixed. Open-loop
+        fixes the rate and lets the backlog grow when the engine can't keep up;
+        here concurrency is fixed and throughput is the measurement -- N over
+        latency -- so a slow engine shows up as fewer queries per second, never
+        as a pile-up.
+        """
+        args = self.args
+        slots = max(1, args.concurrency)
+        passes = args.repeat or 0
+        # 0 = keep going until --duration or Ctrl-C stops it.
+        total = len(self.queries) * passes if passes else 0
+
+        print(
+            "Concurrency: %d slot(s), %d quer%s in the pool, %s%s"
+            % (slots, len(self.queries),
+               "y" if len(self.queries) == 1 else "ies",
+               "%d pass(es) = %d quer%s"
+               % (passes, total, "y" if total == 1 else "ies")
+               if total else "unlimited passes",
+               ", stopping after %s" % format_duration(args.duration)
+               if args.duration else "")
+        )
+        print("Engine: %s | order=%s | fetch=%s"
+              % (self.engine.name, args.order, args.fetch))
+        if args.fetch != "all":
+            print("  ! --fetch %s returns before the result set is drained, so "
+                  "a slot takes its next query while this one is still "
+                  "streaming. Use --fetch all to hold exactly %d in flight."
+                  % (args.fetch, slots))
+
+        # One connection per slot, opened up front: a slot that has to build a
+        # connection mid-run is a slot not running a query, which would dent
+        # both the concurrency and the latency it reports.
+        if self.engine.name != "dry-run":
+            print("Opening %d connection(s)..." % slots)
+            opened = time.monotonic()
+            self.engine.warmup(slots)
+            print("Connections ready in %.1fs" % (time.monotonic() - opened))
+
+        def _slot(slot_id: int) -> None:
+            while not self._stop.is_set() and not self._out_of_time():
+                with self._issue_lock:
+                    if total and self._issued >= total:
+                        return
+                    issued = self._issued
+                    self._issued += 1
+                    if args.order == "random":
+                        query = self._rand.choice(self.queries)
+                    else:
+                        query = self.queries[issued % len(self.queries)]
+                now = time.monotonic() - self.t0
+                result = Result(
+                    seq=issued + 1,
+                    cycle=issued // len(self.queries),
+                    second=issued % len(self.queries),
+                    query_index=query.index,
+                    query_name=query.name,
+                    # Nothing was scheduled: the slot came free, so lag is 0
+                    # by construction, as in sequential mode.
+                    scheduled=now,
+                    submitted=now,
+                    started=now,
+                    finished=now,
+                )
+                with self.stats.lock:
+                    self.stats.inflight += 1
+                    self.stats.submitted += 1
+                self._execute(result, query)
+
+        reporter = threading.Thread(target=self._reporter, daemon=True)
+        self._emit_run_start("concurrency=%d" % slots)
+        self.t0 = time.monotonic()
+        reporter.start()
+        print("Starting closed-loop run. Ctrl-C to stop early.\n")
+
+        # Daemon threads: a slot wedged in the driver must not keep the
+        # process alive, same reasoning as the pattern-mode drain.
+        threads = [
+            threading.Thread(target=_slot, args=(i,), name="slot%d" % i,
+                             daemon=True)
+            for i in range(slots)
+        ]
+        limit = args.drain_timeout or 0
+        deadline = None
+        try:
+            for thread in threads:
+                thread.start()
+            while any(thread.is_alive() for thread in threads):
+                if self._stop_hard.is_set():
+                    break
+                # Slots run as long as there is work, so the drain clock only
+                # starts once the pool is spent or the run was stopped --
+                # otherwise a legitimately long run would be cut off.
+                finishing = (self._stop.is_set() or self._out_of_time()
+                             or (total and self._issued >= total))
+                if finishing and limit:
+                    if deadline is None:
+                        deadline = time.monotonic() + limit
+                    elif time.monotonic() >= deadline:
+                        self._emit(
+                            "! slot(s) still running %s after the pool was "
+                            "spent -- abandoning" % format_duration(limit))
+                        break
+                time.sleep(0.1)
+        except KeyboardInterrupt:
+            self._stop.set()
+            print("\nInterrupted -- waiting for in-flight queries...")
+
+        alive = [t for t in threads if t.is_alive()]
+        if alive:
+            self.abandoned = len(alive)
+            self._emit("! %d slot(s) still running -- cancelling and abandoning"
+                       % self.abandoned)
+            self.engine.cancel_all()
+
+        self._stop.set()
+        reporter.join(timeout=2)
+        self._emit_run_end()
+        if self._log_fh is not None:
+            self._log_fh.close()
+            self._log_fh = None
+
     def _run_sequential(self) -> None:
         """
         One query at a time, start to finish, no arrival pattern and no pool.
@@ -966,6 +1098,10 @@ class WorkloadRunner:
         if args.log_file:
             self._log_fh = open(args.log_file, "w", encoding="utf-8")
             print("Per-second log: %s" % args.log_file)
+
+        if args.concurrency:
+            self._run_concurrency()
+            return
 
         if args.sequential:
             self._run_sequential()
@@ -1182,6 +1318,12 @@ def build_parser() -> argparse.ArgumentParser:
                     "second-by-second arrival pattern.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
+    p.add_argument("--concurrency", type=int, default=0, metavar="N",
+                   help="Closed loop: hold exactly N queries in flight, each "
+                        "slot starting its next query the moment the previous "
+                        "one finishes. --workload is ignored and the run ends "
+                        "when the query pool is spent. Throughput is measured, "
+                        "not requested")
     p.add_argument("--sequential", action="store_true",
                    help="Run the queries one at a time instead of following an "
                         "arrival pattern; --workload is ignored. Concurrency 1, "
@@ -1285,7 +1427,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     load_env_file(args.env_file)
 
-    timeline = None if args.sequential else parse_workload_csv(args.workload)
+    if args.concurrency and args.sequential:
+        raise SystemExit(
+            "--concurrency and --sequential are different modes; pass one. "
+            "(--concurrency 1 is the sequential case.)"
+        )
+    if args.concurrency < 0:
+        raise SystemExit("--concurrency cannot be negative")
+
+    # Both closed-loop modes drive themselves; there is no arrival pattern.
+    patternless = args.sequential or args.concurrency
+    timeline = None if patternless else parse_workload_csv(args.workload)
     queries = load_queries(args.queries)
     args.timeout = args.timeout or None
     if args.repeat is None:
@@ -1296,6 +1448,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.sequential:
         # One in flight at a time -- a bigger pool would just idle.
         args.workers = 1
+    elif args.concurrency:
+        # One connection per slot; anything more would sit unused.
+        args.workers = args.concurrency
 
     if args.dry_run:
         args.engine = "dry-run"
