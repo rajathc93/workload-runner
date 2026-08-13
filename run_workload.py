@@ -198,7 +198,8 @@ def _alias_and_query_columns(header: Sequence[str]) -> Optional[Tuple[int, int]]
     names = [c.strip().lower().replace(" ", "_") for c in header]
     alias_col = next(
         (i for i, c in enumerate(names) if c in ("query_alias", "alias", "name",
-                                                 "query_name")),
+                                                 "query_name", "query_hash",
+                                                 "hash", "query_id", "id")),
         None,
     )
     query_col = next(
@@ -592,6 +593,10 @@ _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600}
 def parse_duration(text: str) -> float:
     """Parse a run length: '300' (seconds), '90s', '5m', '1h30m'."""
     raw = str(text).strip().lower()
+    if not raw:
+        raise argparse.ArgumentTypeError(
+            "empty duration; use 300, 90s, 5m or 1h30m"
+        )
     try:
         seconds = float(raw)  # a bare number is seconds
     except ValueError:
@@ -1265,12 +1270,18 @@ def print_summary(results: List[Result], wall: float,
             print("  ! at the --workers ceiling (%d) -- the client shaped this "
                   "run, not the engine. Re-run with --workers %d or more."
                   % (workers, int(concurrency * 2) + 1))
-        if target_qps:
-            delivered = len(results) / wall
-            if delivered < 0.95 * target_qps:
-                print("  ! pattern asked for %.0f q/s peak but only %.1f q/s was "
-                      "fired -- the run did not deliver the requested rate."
-                      % (target_qps, delivered))
+    # Whether the *generator* held the pattern is a question about when queries
+    # went on the wire, not about how long the run took: a slow engine stretches
+    # the wall clock through the drain while the schedule was kept perfectly.
+    fire_lags = [(r.submitted - r.scheduled) * 1000 for r in results]
+    if target_qps and fire_lags:
+        p95 = percentile(fire_lags, 95)
+        print("Submit lag (ms)     : p50 %.0f | p95 %.0f | max %.0f"
+              % (percentile(fire_lags, 50), p95, max(fire_lags)))
+        if p95 > 1000:
+            print("  ! the generator itself fell behind the pattern -- this run "
+                  "did not put %.0f q/s on the wire. Fewer queries per "
+                  "process, or a lower rate." % target_qps)
 
     if latencies:
         print("\nLatency (ms)        : min %.0f | p50 %.0f | p90 %.0f | p95 %.0f | "
