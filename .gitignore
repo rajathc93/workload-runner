@@ -8,6 +8,3 @@ __pycache__/
 
 # Run artifacts: per-second logs from actual runs
 *.log
-
-# Local query workloads (may contain internal SQL)
-fw_queries.csv
