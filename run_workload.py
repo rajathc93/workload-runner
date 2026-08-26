@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import csv
 import io
+import json
 import os
 import random
 import signal
@@ -100,6 +101,20 @@ class Query:
     sql: str
 
 
+ENGINE_METRIC_FIELDS = ("engine_queue_ms", "engine_planning_ms",
+                        "engine_exec_ms", "engine_total_ms", "engine_cached")
+
+
+def _as_ms(value) -> Optional[float]:
+    """Engine timings arrive as ints, strings, or not at all."""
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 @dataclass
 class Result:
     seq: int
@@ -116,9 +131,26 @@ class Result:
     query_id: str = ""
     error: str = ""
 
+    # What the engine says it spent on the query, in milliseconds, as opposed
+    # to what the client observed. Filled only with --engine-metrics, and left
+    # as None per-field where an engine does not report that particular number
+    # -- the CSV writes an empty cell for None, so an unreported metric is
+    # never read as a measured zero.
+    engine_queue_ms: Optional[float] = None
+    engine_planning_ms: Optional[float] = None
+    engine_exec_ms: Optional[float] = None
+    engine_total_ms: Optional[float] = None
+    engine_cached: Optional[bool] = None
+
     @property
     def latency(self) -> float:
         return self.finished - self.started
+
+    def apply_metrics(self, metrics: Optional[dict]) -> None:
+        for name in ENGINE_METRIC_FIELDS:
+            value = (metrics or {}).get(name)
+            if value is not None:
+                setattr(self, name, value)
 
     @property
     def lag(self) -> float:
@@ -437,13 +469,62 @@ class E6DataEngine(PooledEngine):
 
     name = "e6data"
 
-    def __init__(self, config: EngineConfig, max_connections: int) -> None:
+    def __init__(self, config: EngineConfig, max_connections: int,
+                 collect_metrics: bool = False) -> None:
         super().__init__(max_connections)
 
         from e6data_python_connector import Connection  # noqa: PLC0415
 
         self._Connection = Connection
         self._cfg = config
+        self._collect_metrics = collect_metrics
+
+    @staticmethod
+    def _metrics(cursor) -> Optional[dict]:
+        """
+        Ask the engine what it spent on the query this cursor just ran.
+
+        explain_analyse() is a second round trip, so the caller stops the
+        latency clock before calling it, and it has to happen before the
+        cursor is cleared -- the planner state it reads is gone afterwards.
+        Anything it raises is swallowed: a missing metric is not a reason to
+        fail a query that actually ran.
+        """
+        try:
+            response = cursor.explain_analyse() or {}
+        except Exception:  # noqa: BLE001 - metrics are best-effort
+            return None
+        planner = {}
+        raw = response.get("planner")
+        if raw:
+            try:
+                planner = json.loads(raw)
+            except (TypeError, ValueError):
+                planner = {}
+        if not isinstance(planner, dict):
+            planner = {}
+        # The planner's executionQueueingTime is the one that participates
+        # in the breakdown below; the response's own queuing_time measures a
+        # different wait and reads 0 on a cluster that is not queueing.
+        queue = _as_ms(planner.get("executionQueueingTime"))
+        if queue is None:
+            queue = _as_ms(response.get("queuing_time"))
+        planning = _as_ms(response.get("parsing_time"))
+        if planning is None:
+            planning = _as_ms(planner.get("parsingTime"))
+        cached = response.get("is_cached")
+        # Despite the name, total_query_time is the execution slice alone: it
+        # comes back smaller than parsingTime on a query that plans slowly and
+        # runs fast, so it cannot be the total. The engine's own end-to-end
+        # number is totalClientQueryTime, and the three add up to it bar a
+        # fixed ~250ms of polling granularity.
+        return {
+            "engine_queue_ms": queue,
+            "engine_planning_ms": planning,
+            "engine_exec_ms": _as_ms(planner.get("total_query_time")),
+            "engine_total_ms": _as_ms(planner.get("totalClientQueryTime")),
+            "engine_cached": bool(cached) if cached is not None else None,
+        }
 
     def _connect(self):
         cfg = self._cfg
@@ -493,8 +574,13 @@ class E6DataEngine(PooledEngine):
             except Exception:
                 pass
             healthy = True
+            # The latency clock stops here, before the metrics round trip, so
+            # asking for the split does not inflate the number it splits.
+            exec_finished = time.monotonic()
             return {"rows": max(rows, 0), "query_id": str(query_id or ""),
-                    "exec_started": exec_started}
+                    "exec_started": exec_started, "exec_finished": exec_finished,
+                    "metrics": self._metrics(cursor) if self._collect_metrics
+                    else None}
         finally:
             self._end(cursor)
             if watchdog is not None:
@@ -569,6 +655,144 @@ class DatabricksEngine(PooledEngine):
             if watchdog is not None:
                 watchdog.cancel()
             self._release(handle, healthy)
+
+
+# --------------------------------------------------------------------------- #
+# Databricks engine-side metrics (post-run)
+# --------------------------------------------------------------------------- #
+
+# Unlike e6data, the Databricks driver hands back no server-side timings with
+# the result -- they live in the workspace query history, which is only
+# queryable after the fact and by statement id. So the split is collected once
+# the run is over instead of per query, which also keeps the extra HTTP calls
+# off the measured path entirely.
+
+_DBX_HISTORY_PATH = "/api/2.0/sql/history/queries"
+_DBX_BATCH = 100          # statement ids per history request
+_DBX_HTTP_TIMEOUT = 30.0
+
+
+def _dbx_queue_ms(metrics: dict, info: dict) -> Optional[float]:
+    """
+    How long the statement sat in a warehouse queue before compiling.
+
+    Databricks reports this as epoch stamps rather than a duration. The window
+    ends at queue_end_time_ms -- not at query_compilation_start_timestamp,
+    which can be several hundred ms later and would count warehouse setup as
+    queueing. It starts at whichever queue the statement entered, falling back
+    to the start of the query for one that was never parked in a named queue
+    but still shows a queue end.
+
+    Measured this way the parts reconcile: queue + compilation + execution
+    lands within ~20ms of total_time_ms, on both a cold provisioning query and
+    a warm one.
+    """
+    ended = _as_ms(metrics.get("queue_end_time_ms"))
+    if ended is None:
+        return None
+    started = None
+    for key in ("provisioning_queue_start_timestamp",
+                "overloading_queue_start_timestamp"):
+        stamp = _as_ms(metrics.get(key))
+        if stamp and (started is None or stamp < started):
+            started = stamp
+    if started is None:
+        started = _as_ms(info.get("query_start_time_ms"))
+    if started is None or ended < started:
+        return None
+    return ended - started
+
+
+def _dbx_metrics(info: dict) -> dict:
+    metrics = info.get("metrics") or {}
+    cached = metrics.get("result_from_cache")
+    return {
+        "engine_queue_ms": _dbx_queue_ms(metrics, info),
+        "engine_planning_ms": _as_ms(metrics.get("compilation_time_ms")),
+        "engine_exec_ms": _as_ms(metrics.get("execution_time_ms")),
+        "engine_total_ms": _as_ms(metrics.get("total_time_ms")),
+        "engine_cached": bool(cached) if cached is not None else None,
+    }
+
+
+def _dbx_history_batch(requests, url: str, headers: dict,
+                       statement_ids: Sequence[str]) -> dict:
+    """Return {query_id: query_info} for the given statement ids."""
+    found: dict = {}
+    params = [("include_metrics", "true"),
+              ("max_results", str(min(len(statement_ids), 999)))]
+    params += [("filter_by.statement_ids", sid) for sid in statement_ids]
+    token = None
+    while True:
+        page = list(params)
+        if token:
+            page.append(("page_token", token))
+        response = requests.get(url, headers=headers, params=page,
+                                timeout=_DBX_HTTP_TIMEOUT)
+        response.raise_for_status()
+        payload = response.json() or {}
+        for info in payload.get("res") or []:
+            query_id = info.get("query_id")
+            if query_id:
+                found[query_id] = info
+        token = payload.get("next_page_token") if payload.get("has_next_page") else None
+        if not token:
+            return found
+
+
+def fetch_databricks_metrics(config: DatabricksConfig, results: List[Result],
+                             attempts: int = 3,
+                             wait: float = 3.0) -> Tuple[int, int, str]:
+    """
+    Fill in engine-side timings from the workspace query history.
+
+    Returns (filled, wanted, problem). Nothing here can fail the run: the
+    queries have already been measured, and a history lookup that does not
+    work just leaves those columns empty.
+    """
+    try:
+        import requests  # noqa: PLC0415 - only needed for this one lookup
+    except ImportError:
+        return 0, 0, "the requests package is not installed"
+
+    wanted = {r.query_id: r for r in results if r.query_id and r.status == "ok"}
+    if not wanted:
+        return 0, 0, ("the driver reported no query ids -- a 3.x or newer "
+                      "databricks-sql-connector exposes cursor.query_id")
+
+    url = "https://%s%s" % (config.host, _DBX_HISTORY_PATH)
+    headers = {"Authorization": "Bearer %s" % config.token}
+    pending = list(wanted)
+    filled = 0
+    problem = ""
+    for attempt in range(max(1, attempts)):
+        if not pending:
+            break
+        if attempt:
+            # The history service is eventually consistent: a query that has
+            # only just finished can take a few seconds to show up there.
+            time.sleep(wait)
+        missing: List[str] = []
+        for start in range(0, len(pending), _DBX_BATCH):
+            batch = pending[start:start + _DBX_BATCH]
+            try:
+                found = _dbx_history_batch(requests, url, headers, batch)
+            except Exception as exc:  # noqa: BLE001 - reported, never raised
+                problem = ("%s: %s" % (type(exc).__name__, exc)).replace("\n", " ")[:200]
+                missing.extend(batch)
+                continue
+            for query_id in batch:
+                info = found.get(query_id)
+                if info is None:
+                    missing.append(query_id)
+                    continue
+                wanted[query_id].apply_metrics(_dbx_metrics(info))
+                filled += 1
+        pending = missing
+    if pending and not problem:
+        problem = "%d quer%s missing from the query history" % (
+            len(pending), "y" if len(pending) == 1 else "ies")
+    return filled, len(wanted), problem
 
 
 # --------------------------------------------------------------------------- #
@@ -725,6 +949,7 @@ class WorkloadRunner:
 
     def _execute(self, result: Result, query: Query) -> None:
         result.started = time.monotonic() - self.t0
+        finished: Optional[float] = None
         with self.stats.lock:
             self.stats.started += 1
         try:
@@ -738,11 +963,19 @@ class WorkloadRunner:
             exec_started = payload.get("exec_started")
             if exec_started is not None:
                 result.started = exec_started - self.t0
+            # Drivers that go back for engine-side metrics stamp the end of
+            # the query itself, so that extra round trip stays out of latency.
+            exec_finished = payload.get("exec_finished")
+            if exec_finished is not None:
+                finished = exec_finished - self.t0
+            result.apply_metrics(payload.get("metrics"))
         except BaseException as exc:  # noqa: BLE001 - recorded per query
             result.status = "error"
             result.error = ("%s: %s" % (type(exc).__name__, exc)).replace("\n", " ")[:300]
         finally:
-            result.finished = time.monotonic() - self.t0
+            if finished is None:
+                finished = time.monotonic() - self.t0
+            result.finished = finished
             with self.stats.lock:
                 self.stats.inflight -= 1
                 self.stats.completed += 1
@@ -1217,6 +1450,11 @@ def percentile(values: Sequence[float], pct: float) -> float:
     return ordered[lo] + (ordered[hi] - ordered[lo]) * (k - lo)
 
 
+def _cell(value: Optional[float]) -> str:
+    """An unreported engine metric is blank, never 0."""
+    return "" if value is None else "%.1f" % value
+
+
 def write_results(path: str, results: List[Result]) -> None:
     with open(path, "w", encoding="utf-8", newline="") as fh:
         writer = csv.writer(fh)
@@ -1224,7 +1462,9 @@ def write_results(path: str, results: List[Result]) -> None:
             [
                 "seq", "cycle", "second", "query_index", "query_name",
                 "scheduled_s", "submitted_s", "started_s", "finished_s",
-                "lag_ms", "latency_ms", "status", "rows", "query_id", "error",
+                "lag_ms", "latency_ms", "status", "rows", "query_id",
+                "engine_queue_ms", "engine_planning_ms", "engine_exec_ms",
+                "engine_total_ms", "engine_cached", "error",
             ]
         )
         for i, r in enumerate(sorted(results, key=lambda r: r.scheduled)):
@@ -1234,7 +1474,11 @@ def write_results(path: str, results: List[Result]) -> None:
                     "%.4f" % r.scheduled, "%.4f" % r.submitted,
                     "%.4f" % r.started, "%.4f" % r.finished,
                     "%.1f" % (r.lag * 1000), "%.1f" % (r.latency * 1000),
-                    r.status, r.rows, r.query_id, r.error,
+                    r.status, r.rows, r.query_id,
+                    _cell(r.engine_queue_ms), _cell(r.engine_planning_ms),
+                    _cell(r.engine_exec_ms), _cell(r.engine_total_ms),
+                    "" if r.engine_cached is None else int(r.engine_cached),
+                    r.error,
                 ]
             )
 
@@ -1297,16 +1541,67 @@ def print_summary(results: List[Result], wall: float,
             print("  ! p95 lag > 1s -- the engine or worker pool could not keep up "
                   "with the requested rate; raise --workers or lower the pattern.")
 
+    def _values(rows: Sequence[Result], attr: str) -> List[float]:
+        return [getattr(r, attr) for r in rows if getattr(r, attr) is not None]
+
+    # Everything above is client-perceived: measured in this process, from the
+    # call into the driver to the last row. What follows is the engine's own
+    # account of the same queries, so the two can be read against each other.
+    timed = [r for r in ok if any(getattr(r, f) is not None
+                                  for f in ENGINE_METRIC_FIELDS)]
+    if timed:
+        print("\nEngine-reported (ms)  -- %d of %d queries"
+              % (len(timed), len(ok)))
+        print("  %-20s %8s %8s %8s" % ("", "p50", "p95", "max"))
+        for label, attr in (("queueing", "engine_queue_ms"),
+                            ("planning", "engine_planning_ms"),
+                            ("execution", "engine_exec_ms"),
+                            ("engine total", "engine_total_ms")):
+            values = _values(ok, attr)
+            if values:
+                print("  %-20s %8.0f %8.0f %8.0f"
+                      % (label, percentile(values, 50), percentile(values, 95),
+                         max(values)))
+        outside = [r.latency * 1000 - r.engine_total_ms
+                   for r in ok if r.engine_total_ms is not None]
+        if outside:
+            print("  %-20s %8.0f %8.0f %8.0f"
+                  % ("outside the engine", percentile(outside, 50),
+                     percentile(outside, 95), max(outside)))
+            print("    (client-perceived latency minus the engine's own total: "
+                  "transport,\n     result fetch and driver time. A negative "
+                  "p50 means the two clocks\n     do not cover the same span, "
+                  "not that the query was faster than itself.)")
+        cached = [r for r in ok if r.engine_cached]
+        if cached:
+            print("  ! %d quer%s served from the engine's result cache"
+                  % (len(cached), "y" if len(cached) == 1 else "ies"))
+        if len(timed) < len(ok):
+            print("  ! %d quer%s no engine timings -- see the notes above"
+                  % (len(ok) - len(timed),
+                     "y has" if len(ok) - len(timed) == 1 else "ies have"))
+
     if ok:
         print("\nPer-query breakdown")
-        print("  %-28s %6s %8s %8s %8s" % ("query", "count", "p50 ms", "p95 ms", "max ms"))
+        header = "  %-28s %6s %8s %8s %8s" % ("query", "count", "p50 ms",
+                                              "p95 ms", "max ms")
+        if timed:
+            header += " %8s %8s" % ("plan p50", "eng p50")
+        print(header)
         by_query: dict = {}
         for r in ok:
-            by_query.setdefault((r.query_index, r.query_name), []).append(r.latency * 1000)
-        for (idx, name), lat in sorted(by_query.items()):
+            by_query.setdefault((r.query_index, r.query_name), []).append(r)
+        for (idx, name), group in sorted(by_query.items()):
+            lat = [r.latency * 1000 for r in group]
             label = ("[%d] %s" % (idx, name))[:28]
-            print("  %-28s %6d %8.0f %8.0f %8.0f"
-                  % (label, len(lat), percentile(lat, 50), percentile(lat, 95), max(lat)))
+            line = ("  %-28s %6d %8.0f %8.0f %8.0f"
+                    % (label, len(lat), percentile(lat, 50),
+                       percentile(lat, 95), max(lat)))
+            if timed:
+                for attr in ("engine_planning_ms", "engine_total_ms"):
+                    values = _values(group, attr)
+                    line += (" %8.0f" % percentile(values, 50)) if values else " %8s" % "-"
+            print(line)
 
     if failed:
         print("\nTop errors")
@@ -1375,6 +1670,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--log-file", help="Also write the per-second log to this file")
     p.add_argument("--engine", choices=("e6data", "databricks", "dry-run"),
                    default="e6data", help="Which engine to run the workload against")
+    p.add_argument("--engine-metrics", action="store_true",
+                   help="Also record what the engine says it spent per query "
+                        "-- queueing, planning, execution -- next to the "
+                        "client-perceived latency. On e6data this is one extra "
+                        "round trip per query, taken after the latency clock "
+                        "has stopped; on Databricks the numbers are read from "
+                        "the query history once the run is over")
     p.add_argument("--dry-run", action="store_true",
                    help="Shorthand for --engine dry-run (no connection, no credentials)")
     p.add_argument("--env-file", default=".env", help="File to load env vars from")
@@ -1466,6 +1768,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.dry_run:
         args.engine = "dry-run"
 
+    if args.engine_metrics and args.engine == "dry-run":
+        print("! --engine-metrics needs a real engine; ignoring it.")
+        args.engine_metrics = False
+
     if args.engine == "dry-run":
         engine = DryRunEngine()
     elif args.engine == "databricks":
@@ -1479,7 +1785,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         config = engine_config_from(args)
         config.validate()
-        engine = E6DataEngine(config, max_connections=args.workers)
+        engine = E6DataEngine(config, max_connections=args.workers,
+                              collect_metrics=args.engine_metrics)
         print("Connecting to e6data %s:%d (catalog=%s, database=%s, cluster=%s)"
               % (config.host, config.port, config.catalog, config.database,
                  config.cluster_name))
@@ -1521,6 +1828,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     finally:
         engine.close()
     wall = time.monotonic() - started
+
+    if args.engine_metrics and args.engine == "databricks" and runner.results:
+        print("Reading engine-side metrics from the Databricks query history...")
+        filled, wanted, problem = fetch_databricks_metrics(config, runner.results)
+        print("  got timings for %d of %d quer%s"
+              % (filled, wanted, "y" if wanted == 1 else "ies"))
+        if problem:
+            print("  ! %s" % problem)
 
     if runner.results:
         write_results(args.out, runner.results)

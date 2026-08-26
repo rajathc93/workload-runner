@@ -150,6 +150,7 @@ environment (`E6_HOST`, `E6_PORT`, `E6_USER`, `E6_TOKEN`, `E6_CATALOG`,
 | `--prewarm N` | Open N connections before the clock starts |
 | `--fetch all\|one\|none` | How much of each result set to drain. `all` is the honest default — `none` measures submission, not query time |
 | `--max-inflight N` | Shed load instead of queueing once N queries are in flight; shed queries are recorded as `dropped` |
+| `--engine-metrics` | Also record what the engine says it spent per query — queueing, planning, execution — beside the client-perceived latency. See [Engine-side timings](#engine-side-timings) |
 | `--log-file PATH` | Tee the per-second log to a file as well as stderr |
 | `--timeout S` | Cancel a query after S seconds |
 | `--drain-timeout T` | How long to wait for in-flight queries once the pattern ends or the run is stopped (default `120`). Past it they are cancelled and recorded as `abandoned`; `0` waits forever |
@@ -192,6 +193,9 @@ All from the `workload-runner` directory. Credentials come from `.env`; add
 
 # with a per-query timeout, don't drain result sets
 .venv/bin/python run_workload.py --engine e6data --sequential --timeout 120 --fetch one -o results_e6_seq_fast.csv
+
+# with the engine's own planning/execution split beside the client number
+.venv/bin/python run_workload.py --engine e6data --sequential --engine-metrics -o results_e6_seq.csv
 
 # same baseline on Databricks -- directly comparable output
 .venv/bin/python run_workload.py --engine databricks --sequential -o results_dbx_seq.csv --log-file dbx_seq.log
@@ -265,12 +269,117 @@ Then a summary and a per-query CSV (`results.csv`):
 
 ```
 seq, cycle, second, query_index, query_name, scheduled_s, submitted_s,
-started_s, finished_s, lag_ms, latency_ms, status, rows, query_id, error
+started_s, finished_s, lag_ms, latency_ms, status, rows, query_id,
+engine_queue_ms, engine_planning_ms, engine_exec_ms, engine_total_ms,
+engine_cached, error
 ```
 
 `scheduled_s` is when the pattern wanted the query to fire; `started_s` is when a
 worker actually picked it up. **`lag_ms` is the gap between them** — the number
 that tells you whether the run was valid.
+
+**`latency_ms` is the end-to-end, client-perceived query time**: submit →
+execute → drain the result set, measured in this process. It excludes the wait
+for a pooled connection (that is in `lag_ms`) and, with `--fetch one|none`,
+excludes the part of the result set never read. The `engine_*` columns are empty
+unless `--engine-metrics` was passed.
+
+### Engine-side timings
+
+`--engine-metrics` adds the engine's own account of each query next to the
+client's, so a slow query can be attributed rather than guessed at:
+
+| Column | e6data | Databricks |
+|---|---|---|
+| `engine_queue_ms` | `executionQueueingTime` | `queue_end_time_ms` minus the queue start; empty when no queue end is reported |
+| `engine_planning_ms` | `parsing_time` | `compilation_time_ms` |
+| `engine_exec_ms` | `total_query_time` | `execution_time_ms` |
+| `engine_total_ms` | `totalClientQueryTime` | `total_time_ms` |
+| `engine_cached` | `is_cached` | `result_from_cache` |
+
+Two e6data field names are counterintuitive and worth knowing before you read
+the CSV. **`total_query_time` is the execution slice, not the total** — it comes
+back smaller than `parsingTime` on a query that plans slowly and runs fast, so
+it cannot be a total. The engine's own end-to-end figure is
+`totalClientQueryTime`, and the parts reconcile:
+
+```
+parsingTime + executionQueueingTime + total_query_time + ~250ms
+    = totalClientQueryTime
+```
+
+measured across queries from 0.8s to 8s, with that last term constant to within
+11ms — it is polling granularity, not error. `queuing_time` on the response is a
+different wait from the planner's `executionQueueingTime` and reads 0 on a
+cluster that is not queueing, so the planner value is the one recorded.
+
+The columns line up one for one with the e6data console's query history, so a
+row in the CSV can be checked against the UI:
+
+| console column | CSV column |
+|---|---|
+| Duration | `engine_exec_ms` |
+| Planning Time | `engine_planning_ms` |
+| Queue Time | `engine_queue_ms` |
+| Client Time | `engine_total_ms` |
+| Cached | `engine_cached` |
+
+Note that the console's **Duration is execution only**. A cold query can show a
+2.9s Duration against a 22.5s Planning Time and a 26.0s Client Time — which is
+the case the split exists to make visible, since `latency_ms` alone would report
+that as a 26-second query.
+
+On the Databricks side, `compilation_time_ms` and `execution_time_ms` are given
+directly but queueing is not, so it is derived. The window **ends at
+`queue_end_time_ms`, not at `query_compilation_start_timestamp`** — the latter
+can be several hundred ms later, and using it counts warehouse setup as
+queueing. It starts at `provisioning_queue_start_timestamp` (or
+`overloading_queue_start_timestamp`), falling back to `query_start_time_ms` for
+a warm query that entered no named queue but still reports a queue end. Derived
+that way the parts reconcile against the engine's own total:
+
+```
+queue + compilation + execution  ≈  total_time_ms     (within ~20ms)
+```
+
+on a cold provisioning query (2273 + 2910 + 5392 vs 10593) and a warm one
+(28 + 1082 + 2069 vs 3179) alike.
+
+An empty cell means the engine did not report that number — it is never written
+as a zero, so a blank is never mistaken for a measurement.
+
+Where they come from differs by engine, and so does the cost:
+
+- **e6data** — one `explain_analyse()` round trip per query, on the same cursor,
+  taken *after* the latency clock has stopped. Asking for the split does not
+  inflate the number being split, but it is an extra call per query: at high
+  rates it is load the engine would not otherwise see.
+- **Databricks** — nothing is asked during the run. Once it is over, the
+  statement ids are looked up in the workspace query history
+  (`GET /api/2.0/sql/history/queries`, `include_metrics=true`, 100 ids per
+  request), using the same `DATABRICKS_HOST` / `DATABRICKS_TOKEN`. The history
+  is eventually consistent, so the lookup retries a few times for queries that
+  have not appeared yet. Requires a connector new enough to expose
+  `cursor.query_id` (3.x+).
+
+Neither path can fail a run: the queries have already been measured, and a
+lookup that does not work just leaves those columns empty.
+
+The summary gains a matching block, plus `outside the engine` — client-perceived
+latency minus the engine's own total, i.e. transport, result fetch and driver
+time:
+
+```
+Engine-reported (ms)  -- 25 of 25 queries
+                            p50      p95      max
+  queueing                    6       11       12
+  planning                   22       38       39
+  execution                  29       66       67
+  engine total               50       80       82
+  outside the engine          6        8       10
+```
+
+and two extra columns in the per-query breakdown (`plan p50`, `eng p50`).
 
 ## How the load is generated
 

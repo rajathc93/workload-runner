@@ -7,7 +7,7 @@ handling, exit codes, and whether the process actually terminates.
 
 No real engine is contacted.
 """
-import csv, os, subprocess, sys, tempfile, threading, time
+import csv, io, os, subprocess, sys, tempfile, threading, time
 import statistics as st
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -342,9 +342,15 @@ rows = list(csv.DictReader(open(out)))
 check("results CSV row count matches", len(rows) == pool, "%d rows" % len(rows))
 expect = ["seq", "cycle", "second", "query_index", "query_name", "scheduled_s",
           "submitted_s", "started_s", "finished_s", "lag_ms", "latency_ms",
-          "status", "rows", "query_id", "error"]
+          "status", "rows", "query_id", "engine_queue_ms", "engine_planning_ms",
+          "engine_exec_ms", "engine_total_ms", "engine_cached", "error"]
 check("results CSV header unchanged", list(rows[0].keys()) == expect)
 check("statuses are valid", set(r["status"] for r in rows) <= {"ok", "error", "dropped"})
+check("engine metric cells blank when not collected",
+      all(r["engine_planning_ms"] == "" and r["engine_cached"] == "" for r in rows))
+
+code, so, se, el = cli(["--dry-run", "--sequential", "--engine-metrics", "-o", out])
+check("--engine-metrics ignored on dry-run", code == 0 and "needs a real engine" in so)
 text = open(log).read()
 check("log has run start stamp", "# run start" in text)
 check("log has run end stamp", "# run end" in text)
@@ -379,6 +385,134 @@ check("no false warning when the client kept up",
       "warnings: %s" % [l.strip() for l in so.splitlines() if l.strip().startswith("!")])
 check("submit lag reported and small when the schedule was held",
       "Submit lag" in so)
+
+# --------------------------------------------------------------------------- #
+print("\n== 7b. engine-reported metrics ==")
+# --------------------------------------------------------------------------- #
+
+
+class MetricEngine(SimEngine):
+    """Engine that reports its own timings, as the e6data driver does."""
+    name = "metric-sim"
+
+    def __init__(self, seconds=0.05, extra=0.05):
+        super().__init__(seconds=seconds)
+        self.extra = extra   # cost of the metrics round trip itself
+
+    def run(self, query, fetch, timeout):
+        exec_started = time.monotonic()
+        time.sleep(self.seconds)
+        exec_finished = time.monotonic()
+        time.sleep(self.extra)   # the explain_analyse() round trip
+        return {"rows": 7, "query_id": "q", "exec_started": exec_started,
+                "exec_finished": exec_finished,
+                "metrics": {"engine_queue_ms": 5.0, "engine_planning_ms": 12.0,
+                            "engine_exec_ms": None, "engine_total_ms": 30.0,
+                            "engine_cached": False}}
+
+
+r = run_mode(["--sequential"], engine=MetricEngine(seconds=0.05, extra=0.05))
+check("engine metrics land on the result",
+      all(x.engine_planning_ms == 12.0 and x.engine_total_ms == 30.0
+          for x in r.results))
+lats = [x.latency * 1000 for x in r.results]
+check("metrics round trip stays out of latency", max(lats) < 90,
+      "max %.0fms against a 50ms query + 50ms metrics call" % max(lats))
+
+mout = "%s/metrics.csv" % SCRATCH
+rw.write_results(mout, r.results)
+mrows = list(csv.DictReader(open(mout)))
+check("engine columns written", mrows[0]["engine_planning_ms"] == "12.0"
+      and mrows[0]["engine_queue_ms"] == "5.0" and mrows[0]["engine_cached"] == "0")
+check("unreported metric stays blank, not zero", mrows[0]["engine_exec_ms"] == "")
+
+buf = io.StringIO()
+_stdout = sys.stdout
+sys.stdout = buf
+try:
+    rw.print_summary(r.results, wall=5.0)
+finally:
+    sys.stdout = _stdout
+text = buf.getvalue()
+check("summary prints the engine split", "Engine-reported" in text
+      and "planning" in text and "outside the engine" in text)
+check("per-query table gains engine columns", "plan p50" in text
+      and "eng p50" in text)
+
+# Databricks history mapping, without touching a workspace.
+info = {"query_id": "abc", "query_start_time_ms": 999_000, "metrics": {
+    "total_time_ms": 900, "compilation_time_ms": 300, "execution_time_ms": 500,
+    "result_from_cache": False, "provisioning_queue_start_timestamp": 1_000_000,
+    "queue_end_time_ms": 1_000_400,
+    # Later than the queue end by design: compilation start would overstate
+    # the queue by counting warehouse setup, which is the bug this pins.
+    "query_compilation_start_timestamp": 1_000_950}}
+m = rw._dbx_metrics(info)
+check("databricks metrics mapped", m["engine_planning_ms"] == 300.0
+      and m["engine_exec_ms"] == 500.0 and m["engine_total_ms"] == 900.0
+      and m["engine_queue_ms"] == 400.0,
+      "queue=%r" % m["engine_queue_ms"])
+m2 = rw._dbx_metrics({"query_id": "x", "metrics": {"total_time_ms": 10}})
+check("no queue stamps means no queue time", m2["engine_queue_ms"] is None
+      and m2["engine_cached"] is None)
+# A warm query parks in no named queue but still reports a queue end.
+m3 = rw._dbx_metrics({"query_id": "y", "query_start_time_ms": 500_000,
+                      "metrics": {"total_time_ms": 60, "queue_end_time_ms": 500_028}})
+check("queue measured from query start when no queue was named",
+      m3["engine_queue_ms"] == 28.0, "queue=%r" % m3["engine_queue_ms"])
+
+
+# The history lookup itself, against a stand-in workspace: one query is only
+# published on the second attempt, which is the eventual-consistency case.
+class FakeResponse:
+    def __init__(self, payload): self.payload = payload
+    def raise_for_status(self): pass
+    def json(self): return self.payload
+
+
+class FakeRequests:
+    def __init__(self, late): self.late, self.calls = late, 0
+    def get(self, url, headers=None, params=None, timeout=None):
+        self.calls += 1
+        asked = [v for k, v in params if k == "filter_by.statement_ids"]
+        rows = [{"query_id": q, "metrics": {"total_time_ms": 100,
+                                            "compilation_time_ms": 20,
+                                            "execution_time_ms": 70}}
+                for q in asked if not (q == self.late and self.calls == 1)]
+        return FakeResponse({"res": rows, "has_next_page": False})
+
+
+fake = FakeRequests(late="qid-2")
+sys.modules["requests"] = fake
+try:
+    res = [rw.Result(seq=i, cycle=0, second=0, query_index=i, query_name="q%d" % i,
+                     scheduled=0, submitted=0, started=0, finished=0.1,
+                     status="ok", query_id="qid-%d" % i) for i in range(3)]
+    res.append(rw.Result(seq=9, cycle=0, second=0, query_index=9, query_name="bad",
+                         scheduled=0, submitted=0, started=0, finished=0.1,
+                         status="error", query_id="qid-9"))
+    cfg = rw.DatabricksConfig(host="example.cloud.databricks.com",
+                              http_path="/sql/1.0/warehouses/x", token="t")
+    filled, wanted, problem = rw.fetch_databricks_metrics(cfg, res, attempts=2, wait=0)
+finally:
+    del sys.modules["requests"]
+check("databricks history fills every successful query",
+      filled == 3 and wanted == 3 and not problem,
+      "filled=%d wanted=%d problem=%r" % (filled, wanted, problem))
+check("history retried for the query that lagged",
+      res[2].engine_exec_ms == 70.0 and fake.calls == 2, "%d calls" % fake.calls)
+check("failed queries are not looked up", res[3].engine_total_ms is None)
+
+sys.modules["requests"] = FakeRequests(late="qid-0")
+try:
+    res2 = [rw.Result(seq=0, cycle=0, second=0, query_index=0, query_name="q",
+                      scheduled=0, submitted=0, started=0, finished=0.1,
+                      status="ok", query_id="qid-0")]
+    filled2, wanted2, problem2 = rw.fetch_databricks_metrics(cfg, res2, attempts=1, wait=0)
+finally:
+    del sys.modules["requests"]
+check("missing history reported, never raised",
+      filled2 == 0 and "missing from the query history" in problem2, problem2)
 
 # --------------------------------------------------------------------------- #
 print("\n== 8. robustness: wedged queries must not hang the process ==")
