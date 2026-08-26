@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import csv
 import io
+import json
 import os
 import random
 import signal
@@ -94,10 +95,139 @@ class DatabricksConfig:
 
 
 @dataclass
+class StarburstConfig:
+    """Starburst Galaxy or Enterprise, both spoken to with the Trino client."""
+    host: str = ""
+    port: int = 443
+    user: str = ""
+    password: str = ""     # Galaxy token, or the account password on Enterprise
+    jwt: str = ""          # used instead of password when set
+    catalog: Optional[str] = None
+    schema: Optional[str] = None
+    role: Optional[str] = None
+    secure: bool = True
+
+    def validate(self) -> None:
+        missing = [name for name in ("host", "user") if not getattr(self, name)]
+        if not self.password and not self.jwt:
+            missing.append("password or jwt")
+        if missing:
+            raise SystemExit(
+                "Missing Starburst credentials: %s\n"
+                "Set them in .env / environment (STARBURST_HOST, STARBURST_USER, "
+                "STARBURST_PASSWORD or STARBURST_JWT, ...) or pass "
+                "--sb-host/--sb-user/--sb-password." % ", ".join(missing)
+            )
+
+
+@dataclass
+class SnowflakeConfig:
+    """Snowflake, over the official Python connector."""
+    account: str = ""               # orgname-account_name, or the legacy locator
+    user: str = ""
+    # Three ways in, tried in this order. Snowflake is retiring single-factor
+    # password sign-in, so a password is the last resort rather than the
+    # default: a programmatic access token or a key pair is what a benchmark
+    # runner should be using.
+    pat: str = ""                   # programmatic access token
+    private_key_path: str = ""      # key-pair auth
+    private_key_passphrase: str = ""
+    password: str = ""
+    warehouse: Optional[str] = None
+    database: Optional[str] = None
+    schema: Optional[str] = None
+    role: Optional[str] = None
+    # Snowflake serves a repeated query from its result cache in a few
+    # milliseconds without waking the warehouse at all, which would hide the
+    # very thing a load test is trying to measure. Off unless asked for.
+    use_cached_result: bool = False
+
+    def session_parameters(self) -> dict:
+        return {"USE_CACHED_RESULT": "TRUE" if self.use_cached_result else "FALSE"}
+
+    def _private_key_der(self) -> bytes:
+        """Read the PEM key from disk as the DER bytes the connector wants."""
+        from cryptography.hazmat.backends import default_backend  # noqa: PLC0415
+        from cryptography.hazmat.primitives import serialization   # noqa: PLC0415
+
+        with open(self.private_key_path, "rb") as handle:
+            key = serialization.load_pem_private_key(
+                handle.read(),
+                password=(self.private_key_passphrase.encode()
+                          if self.private_key_passphrase else None),
+                backend=default_backend(),
+            )
+        return key.private_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+
+    def connect_kwargs(self) -> dict:
+        """Connection arguments, shared by the driver and the metrics lookup."""
+        kwargs = dict(
+            account=self.account,
+            user=self.user,
+            warehouse=self.warehouse,
+            database=self.database,
+            schema=self.schema,
+            role=self.role,
+            session_parameters=self.session_parameters(),
+        )
+        if self.pat:
+            # The connector reads a PAT from `token`, not `password`.
+            kwargs["authenticator"] = "PROGRAMMATIC_ACCESS_TOKEN"
+            kwargs["token"] = self.pat
+        elif self.private_key_path:
+            kwargs["private_key"] = self._private_key_der()
+        else:
+            kwargs["password"] = self.password
+        return kwargs
+
+    def auth_method(self) -> str:
+        """Which credential is in play, for the connection banner."""
+        if self.pat:
+            return "pat"
+        if self.private_key_path:
+            return "key-pair"
+        return "password"
+
+    def validate(self) -> None:
+        missing = [name for name in ("account", "user") if not getattr(self, name)]
+        if not (self.pat or self.private_key_path or self.password):
+            missing.append("token, private key or password")
+        if missing:
+            raise SystemExit(
+                "Missing Snowflake credentials: %s\n"
+                "Set them in .env / environment (SNOWFLAKE_ACCOUNT, "
+                "SNOWFLAKE_USER, and one of SNOWFLAKE_PAT / "
+                "SNOWFLAKE_PRIVATE_KEY_PATH / SNOWFLAKE_PASSWORD) or pass "
+                "--sf-account/--sf-user/--sf-pat.\n"
+                "Snowflake is retiring single-factor password sign-in, so "
+                "prefer a programmatic access token or a key pair."
+                % ", ".join(missing)
+            )
+
+
+@dataclass
 class Query:
     index: int
     name: str
     sql: str
+
+
+ENGINE_METRIC_FIELDS = ("engine_queue_ms", "engine_planning_ms",
+                        "engine_exec_ms", "engine_total_ms", "engine_cached")
+
+
+def _as_ms(value) -> Optional[float]:
+    """Engine timings arrive as ints, strings, or not at all."""
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 @dataclass
@@ -116,9 +246,26 @@ class Result:
     query_id: str = ""
     error: str = ""
 
+    # What the engine says it spent on the query, in milliseconds, as opposed
+    # to what the client observed. Filled only with --engine-metrics, and left
+    # as None per-field where an engine does not report that particular number
+    # -- the CSV writes an empty cell for None, so an unreported metric is
+    # never read as a measured zero.
+    engine_queue_ms: Optional[float] = None
+    engine_planning_ms: Optional[float] = None
+    engine_exec_ms: Optional[float] = None
+    engine_total_ms: Optional[float] = None
+    engine_cached: Optional[bool] = None
+
     @property
     def latency(self) -> float:
         return self.finished - self.started
+
+    def apply_metrics(self, metrics: Optional[dict]) -> None:
+        for name in ENGINE_METRIC_FIELDS:
+            value = (metrics or {}).get(name)
+            if value is not None:
+                setattr(self, name, value)
 
     @property
     def lag(self) -> float:
@@ -437,13 +584,62 @@ class E6DataEngine(PooledEngine):
 
     name = "e6data"
 
-    def __init__(self, config: EngineConfig, max_connections: int) -> None:
+    def __init__(self, config: EngineConfig, max_connections: int,
+                 collect_metrics: bool = False) -> None:
         super().__init__(max_connections)
 
         from e6data_python_connector import Connection  # noqa: PLC0415
 
         self._Connection = Connection
         self._cfg = config
+        self._collect_metrics = collect_metrics
+
+    @staticmethod
+    def _metrics(cursor) -> Optional[dict]:
+        """
+        Ask the engine what it spent on the query this cursor just ran.
+
+        explain_analyse() is a second round trip, so the caller stops the
+        latency clock before calling it, and it has to happen before the
+        cursor is cleared -- the planner state it reads is gone afterwards.
+        Anything it raises is swallowed: a missing metric is not a reason to
+        fail a query that actually ran.
+        """
+        try:
+            response = cursor.explain_analyse() or {}
+        except Exception:  # noqa: BLE001 - metrics are best-effort
+            return None
+        planner = {}
+        raw = response.get("planner")
+        if raw:
+            try:
+                planner = json.loads(raw)
+            except (TypeError, ValueError):
+                planner = {}
+        if not isinstance(planner, dict):
+            planner = {}
+        # The planner's executionQueueingTime is the one that participates
+        # in the breakdown below; the response's own queuing_time measures a
+        # different wait and reads 0 on a cluster that is not queueing.
+        queue = _as_ms(planner.get("executionQueueingTime"))
+        if queue is None:
+            queue = _as_ms(response.get("queuing_time"))
+        planning = _as_ms(response.get("parsing_time"))
+        if planning is None:
+            planning = _as_ms(planner.get("parsingTime"))
+        cached = response.get("is_cached")
+        # Despite the name, total_query_time is the execution slice alone: it
+        # comes back smaller than parsingTime on a query that plans slowly and
+        # runs fast, so it cannot be the total. The engine's own end-to-end
+        # number is totalClientQueryTime, and the three add up to it bar a
+        # fixed ~250ms of polling granularity.
+        return {
+            "engine_queue_ms": queue,
+            "engine_planning_ms": planning,
+            "engine_exec_ms": _as_ms(planner.get("total_query_time")),
+            "engine_total_ms": _as_ms(planner.get("totalClientQueryTime")),
+            "engine_cached": bool(cached) if cached is not None else None,
+        }
 
     def _connect(self):
         cfg = self._cfg
@@ -493,8 +689,13 @@ class E6DataEngine(PooledEngine):
             except Exception:
                 pass
             healthy = True
+            # The latency clock stops here, before the metrics round trip, so
+            # asking for the split does not inflate the number it splits.
+            exec_finished = time.monotonic()
             return {"rows": max(rows, 0), "query_id": str(query_id or ""),
-                    "exec_started": exec_started}
+                    "exec_started": exec_started, "exec_finished": exec_finished,
+                    "metrics": self._metrics(cursor) if self._collect_metrics
+                    else None}
         finally:
             self._end(cursor)
             if watchdog is not None:
@@ -569,6 +770,598 @@ class DatabricksEngine(PooledEngine):
             if watchdog is not None:
                 watchdog.cancel()
             self._release(handle, healthy)
+
+
+class StarburstEngine(PooledEngine):
+    """
+    Starburst (Galaxy or Enterprise) over the Trino client.
+
+    Unlike the other two drivers this one gets some of its metrics for free:
+    the client protocol carries the coordinator's running stats on every
+    response, so queue and elapsed time are already in hand when the query
+    finishes. Planning is not in that payload and needs the coordinator's
+    query-info endpoint, which is why it is filled in after the run.
+    """
+
+    name = "starburst"
+
+    def __init__(self, config: StarburstConfig, max_connections: int,
+                 collect_metrics: bool = False) -> None:
+        super().__init__(max_connections)
+
+        from trino import dbapi  # noqa: PLC0415
+        from trino import auth as trino_auth  # noqa: PLC0415
+
+        self._dbapi = dbapi
+        self._auth_mod = trino_auth
+        self._cfg = config
+        self._collect_metrics = collect_metrics
+
+    def _auth(self):
+        cfg = self._cfg
+        if cfg.jwt:
+            return self._auth_mod.JWTAuthentication(cfg.jwt)
+        return self._auth_mod.BasicAuthentication(cfg.user, cfg.password)
+
+    def _connect(self):
+        cfg = self._cfg
+        kwargs = dict(
+            host=cfg.host,
+            port=cfg.port,
+            user=cfg.user,
+            catalog=cfg.catalog,
+            schema=cfg.schema,
+            http_scheme="https" if cfg.secure else "http",
+        )
+        if cfg.secure:
+            kwargs["auth"] = self._auth()
+        if cfg.role:
+            # Galaxy scopes privileges by role; Trino spells it system=ROLE{n}.
+            kwargs["roles"] = {"system": "ROLE{%s}" % cfg.role}
+        conn = self._dbapi.Connection(**kwargs)
+        return conn, conn.cursor()
+
+    @staticmethod
+    def _metrics(cursor) -> Optional[dict]:
+        """
+        Read the coordinator stats the client already holds.
+
+        These ride along with the query responses, so unlike the e6data path
+        this costs no extra round trip. Planning is absent from the client
+        protocol and is filled in later from the query-info endpoint.
+        """
+        stats = getattr(cursor, "stats", None) or {}
+        if not stats:
+            return None
+        return {
+            "engine_queue_ms": _as_ms(stats.get("queuedTimeMillis")),
+            "engine_planning_ms": None,
+            "engine_exec_ms": None,
+            "engine_total_ms": _as_ms(stats.get("elapsedTimeMillis")),
+            "engine_cached": None,
+        }
+
+    def run(self, query: Query, fetch: str, timeout: Optional[float]):
+        conn, cursor = handle = self._acquire()
+        exec_started = time.monotonic()   # see the note in E6DataEngine.run
+        watchdog = None
+        if timeout:
+            watchdog = threading.Timer(timeout, self._cancel, args=(cursor,))
+            watchdog.daemon = True
+            watchdog.start()
+        healthy = False
+        self._begin(cursor)
+        try:
+            cursor.execute(query.sql)
+            rows = 0
+            if fetch == "all":
+                while True:
+                    batch = cursor.fetchmany(10000)
+                    if not batch:
+                        break
+                    rows += len(batch)
+            elif fetch == "one":
+                cursor.fetchone()
+                rows = 1
+            healthy = True
+            exec_finished = time.monotonic()
+            return {"rows": rows, "query_id": str(cursor.query_id or ""),
+                    "exec_started": exec_started, "exec_finished": exec_finished,
+                    "metrics": self._metrics(cursor) if self._collect_metrics
+                    else None}
+        finally:
+            self._end(cursor)
+            if watchdog is not None:
+                watchdog.cancel()
+            self._release(handle, healthy)
+
+
+class SnowflakeEngine(PooledEngine):
+    """
+    Snowflake driver.
+
+    Like Databricks, the connector hands back no server-side timings with the
+    result -- they surface in the account's query history a moment later, so
+    they are collected once the run is over and never sit on the measured path.
+    Rows are drained with fetchmany() so a large result set is counted without
+    being materialised all at once.
+    """
+
+    name = "snowflake"
+
+    def __init__(self, config: "SnowflakeConfig", max_connections: int,
+                 arraysize: int = 10000) -> None:
+        super().__init__(max_connections)
+
+        try:
+            import snowflake.connector  # noqa: PLC0415
+        except ImportError as exc:
+            # Optional dependency: only this engine needs it, so the runner
+            # installs fine without it and says so plainly when asked for it.
+            raise SystemExit(
+                "--engine snowflake needs the Snowflake connector: %s\n"
+                "Install it with: pip install snowflake-connector-python" % exc
+            )
+
+        self._connector = snowflake.connector
+        self._cfg = config
+        self._arraysize = arraysize
+
+    def _connect(self):
+        conn = self._connector.connect(**self._cfg.connect_kwargs())
+        return conn, conn.cursor()
+
+    def run(self, query: Query, fetch: str, timeout: Optional[float]):
+        conn, cursor = handle = self._acquire()
+        exec_started = time.monotonic()   # see the note in E6DataEngine.run
+        watchdog = None
+        if timeout:
+            watchdog = threading.Timer(timeout, self._cancel, args=(cursor,))
+            watchdog.daemon = True
+            watchdog.start()
+        healthy = False
+        self._begin(cursor)
+        try:
+            cursor.execute(query.sql)
+            rows = 0
+            if fetch == "all":
+                while True:
+                    batch = cursor.fetchmany(self._arraysize)
+                    if not batch:
+                        break
+                    rows += len(batch)
+            elif fetch == "one":
+                cursor.fetchone()
+                rows = 1
+            healthy = True
+            # The connector spells the server-side query id sfqid.
+            return {"rows": rows, "query_id": str(getattr(cursor, "sfqid", "") or ""),
+                    "exec_started": exec_started}
+        finally:
+            self._end(cursor)
+            if watchdog is not None:
+                watchdog.cancel()
+            self._release(handle, healthy)
+
+
+# --------------------------------------------------------------------------- #
+# Starburst engine-side metrics (post-run)
+# --------------------------------------------------------------------------- #
+
+# The client protocol gives queue and elapsed time for free during the run.
+# Planning and execution are only in the coordinator's query-info document, so
+# they are fetched afterwards, one request per query, keeping the extra calls
+# off the measured path.
+
+_SB_INFO_PATH = "/v1/query/%s"
+_SB_HTTP_TIMEOUT = 30.0
+_TRINO_UNITS = (("ms", 1.0), ("us", 0.001), ("ns", 1e-6),
+                ("s", 1000.0), ("m", 60000.0), ("h", 3600000.0), ("d", 86400000.0))
+
+
+def _trino_ms(text) -> Optional[float]:
+    """
+    Parse a Trino duration -- '4.20ms', '1.23s', '2.00m' -- into milliseconds.
+
+    Suffixes are checked longest-first: 'ms' has to win over 'm', or every
+    millisecond reading comes back sixty thousand times too large.
+    """
+    if text is None:
+        return None
+    if isinstance(text, (int, float)):
+        return float(text)
+    raw = str(text).strip()
+    if not raw:
+        return None
+    for suffix, scale in sorted(_TRINO_UNITS, key=lambda kv: -len(kv[0])):
+        if raw.endswith(suffix):
+            try:
+                return float(raw[:-len(suffix)]) * scale
+            except ValueError:
+                return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def _sb_metrics(info: dict) -> dict:
+    stats = info.get("queryStats") or {}
+    # Trino splits the planning phase in two: analysis (parse, resolve, check)
+    # and planning (optimise). Neither alone is what the other engines call
+    # planning, so the column carries their sum.
+    analysis = _trino_ms(stats.get("analysisTime"))
+    planning = _trino_ms(stats.get("planningTime"))
+    parts = [v for v in (analysis, planning) if v is not None]
+    return {
+        "engine_queue_ms": _trino_ms(stats.get("queuedTime")),
+        "engine_planning_ms": sum(parts) if parts else None,
+        "engine_exec_ms": _trino_ms(stats.get("executionTime")),
+        "engine_total_ms": _trino_ms(stats.get("elapsedTime")),
+        "engine_cached": None,
+    }
+
+
+def fetch_starburst_metrics(config: StarburstConfig, results: List[Result],
+                            attempts: int = 2,
+                            wait: float = 2.0) -> Tuple[int, int, str]:
+    """
+    Fill in planning and execution from the coordinator's query-info endpoint.
+
+    Same contract as the Databricks lookup: best effort, never fatal.
+    """
+    try:
+        import requests  # noqa: PLC0415
+    except ImportError:
+        return 0, 0, "the requests package is not installed"
+
+    wanted = {r.query_id: r for r in results if r.query_id and r.status == "ok"}
+    if not wanted:
+        return 0, 0, "the driver reported no query ids"
+
+    scheme = "https" if config.secure else "http"
+    base = "%s://%s:%d" % (scheme, config.host, config.port)
+    headers = {}
+    auth = None
+    if config.jwt:
+        headers["Authorization"] = "Bearer %s" % config.jwt
+    elif config.password:
+        auth = (config.user, config.password)
+
+    pending = list(wanted)
+    filled = 0
+    problem = ""
+    for attempt in range(max(1, attempts)):
+        if not pending:
+            break
+        if attempt:
+            time.sleep(wait)
+        missing: List[str] = []
+        for query_id in pending:
+            try:
+                response = requests.get(base + (_SB_INFO_PATH % query_id),
+                                        headers=headers, auth=auth,
+                                        timeout=_SB_HTTP_TIMEOUT)
+                if response.status_code == 404:
+                    # Finished queries age out of the coordinator's memory.
+                    missing.append(query_id)
+                    continue
+                response.raise_for_status()
+                wanted[query_id].apply_metrics(_sb_metrics(response.json() or {}))
+                filled += 1
+            except Exception as exc:  # noqa: BLE001 - reported, never raised
+                problem = ("%s: %s" % (type(exc).__name__, exc)).replace("\n", " ")[:200]
+                missing.append(query_id)
+        pending = missing
+    if pending and not problem:
+        problem = ("%d quer%s no longer held by the coordinator"
+                   % (len(pending), "y has" if len(pending) == 1 else "ies have"))
+    return filled, len(wanted), problem
+
+
+# --------------------------------------------------------------------------- #
+# Databricks engine-side metrics (post-run)
+# --------------------------------------------------------------------------- #
+
+# Unlike e6data, the Databricks driver hands back no server-side timings with
+# the result -- they live in the workspace query history, which is only
+# queryable after the fact and by statement id. So the split is collected once
+# the run is over instead of per query, which also keeps the extra HTTP calls
+# off the measured path entirely.
+
+_DBX_HISTORY_PATH = "/api/2.0/sql/history/queries"
+_DBX_BATCH = 100          # statement ids per history request
+_DBX_HTTP_TIMEOUT = 30.0
+
+
+def _dbx_queue_ms(metrics: dict, info: dict) -> Optional[float]:
+    """
+    How long the statement sat in a warehouse queue before compiling.
+
+    Databricks reports this as epoch stamps rather than a duration. The window
+    ends at queue_end_time_ms -- not at query_compilation_start_timestamp,
+    which can be several hundred ms later and would count warehouse setup as
+    queueing. It starts at whichever queue the statement entered, falling back
+    to the start of the query for one that was never parked in a named queue
+    but still shows a queue end.
+
+    Measured this way the parts reconcile: queue + compilation + execution
+    lands within ~20ms of total_time_ms, on both a cold provisioning query and
+    a warm one.
+    """
+    ended = _as_ms(metrics.get("queue_end_time_ms"))
+    if ended is None:
+        return None
+    started = None
+    for key in ("provisioning_queue_start_timestamp",
+                "overloading_queue_start_timestamp"):
+        stamp = _as_ms(metrics.get(key))
+        if stamp and (started is None or stamp < started):
+            started = stamp
+    if started is None:
+        started = _as_ms(info.get("query_start_time_ms"))
+    if started is None or ended < started:
+        return None
+    return ended - started
+
+
+def _dbx_metrics(info: dict) -> dict:
+    metrics = info.get("metrics") or {}
+    cached = metrics.get("result_from_cache")
+    return {
+        "engine_queue_ms": _dbx_queue_ms(metrics, info),
+        "engine_planning_ms": _as_ms(metrics.get("compilation_time_ms")),
+        "engine_exec_ms": _as_ms(metrics.get("execution_time_ms")),
+        "engine_total_ms": _as_ms(metrics.get("total_time_ms")),
+        "engine_cached": bool(cached) if cached is not None else None,
+    }
+
+
+def _dbx_history_batch(requests, url: str, headers: dict,
+                       statement_ids: Sequence[str]) -> dict:
+    """Return {query_id: query_info} for the given statement ids."""
+    found: dict = {}
+    params = [("include_metrics", "true"),
+              ("max_results", str(min(len(statement_ids), 999)))]
+    params += [("filter_by.statement_ids", sid) for sid in statement_ids]
+    token = None
+    while True:
+        page = list(params)
+        if token:
+            page.append(("page_token", token))
+        response = requests.get(url, headers=headers, params=page,
+                                timeout=_DBX_HTTP_TIMEOUT)
+        response.raise_for_status()
+        payload = response.json() or {}
+        for info in payload.get("res") or []:
+            query_id = info.get("query_id")
+            if query_id:
+                found[query_id] = info
+        token = payload.get("next_page_token") if payload.get("has_next_page") else None
+        if not token:
+            return found
+
+
+def fetch_databricks_metrics(config: DatabricksConfig, results: List[Result],
+                             attempts: int = 3,
+                             wait: float = 3.0) -> Tuple[int, int, str]:
+    """
+    Fill in engine-side timings from the workspace query history.
+
+    Returns (filled, wanted, problem). Nothing here can fail the run: the
+    queries have already been measured, and a history lookup that does not
+    work just leaves those columns empty.
+    """
+    try:
+        import requests  # noqa: PLC0415 - only needed for this one lookup
+    except ImportError:
+        return 0, 0, "the requests package is not installed"
+
+    wanted = {r.query_id: r for r in results if r.query_id and r.status == "ok"}
+    if not wanted:
+        return 0, 0, ("the driver reported no query ids -- a 3.x or newer "
+                      "databricks-sql-connector exposes cursor.query_id")
+
+    url = "https://%s%s" % (config.host, _DBX_HISTORY_PATH)
+    headers = {"Authorization": "Bearer %s" % config.token}
+    pending = list(wanted)
+    filled = 0
+    problem = ""
+    for attempt in range(max(1, attempts)):
+        if not pending:
+            break
+        if attempt:
+            # The history service is eventually consistent: a query that has
+            # only just finished can take a few seconds to show up there.
+            time.sleep(wait)
+        missing: List[str] = []
+        for start in range(0, len(pending), _DBX_BATCH):
+            batch = pending[start:start + _DBX_BATCH]
+            try:
+                found = _dbx_history_batch(requests, url, headers, batch)
+            except Exception as exc:  # noqa: BLE001 - reported, never raised
+                problem = ("%s: %s" % (type(exc).__name__, exc)).replace("\n", " ")[:200]
+                missing.extend(batch)
+                continue
+            for query_id in batch:
+                info = found.get(query_id)
+                if info is None:
+                    missing.append(query_id)
+                    continue
+                wanted[query_id].apply_metrics(_dbx_metrics(info))
+                filled += 1
+        pending = missing
+    if pending and not problem:
+        problem = "%d quer%s missing from the query history" % (
+            len(pending), "y" if len(pending) == 1 else "ies")
+    return filled, len(wanted), problem
+
+
+# --------------------------------------------------------------------------- #
+# Snowflake engine-side metrics (post-run)
+# --------------------------------------------------------------------------- #
+
+# Snowflake keeps its per-query timings in the account's query history rather
+# than returning them with the result, so like Databricks they are collected
+# once the run is over. The lookup goes through INFORMATION_SCHEMA.QUERY_HISTORY,
+# which is current within seconds; ACCOUNT_USAGE.QUERY_HISTORY carries the same
+# columns but can lag by 45 minutes, which is no use at the end of a run.
+
+_SF_HISTORY_LIMIT = 10000     # the table function's own ceiling
+_SF_MAX_PAGES = 20            # backstop: 200k queries of history is plenty
+
+_SF_HISTORY_COLUMNS = (
+    "QUERY_ID, END_TIME, QUEUED_OVERLOAD_TIME, QUEUED_PROVISIONING_TIME, "
+    "QUEUED_REPAIR_TIME, COMPILATION_TIME, EXECUTION_TIME, TOTAL_ELAPSED_TIME"
+)
+
+# No WHERE on query id: RESULT_LIMIT caps the table function *before* any
+# filter is applied, so filtering in SQL would silently drop rows on a long
+# run. The window is walked backwards instead and matched client-side.
+_SF_HISTORY_SQL = (
+    "SELECT %s FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY("
+    "RESULT_LIMIT => %d))" % (_SF_HISTORY_COLUMNS, _SF_HISTORY_LIMIT)
+)
+_SF_HISTORY_SQL_BEFORE = (
+    "SELECT %s FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY("
+    "END_TIME_RANGE_END => %%s, RESULT_LIMIT => %d))"
+    % (_SF_HISTORY_COLUMNS, _SF_HISTORY_LIMIT)
+)
+
+
+def _sf_metrics(row: dict) -> dict:
+    """
+    Map one query-history row onto the shared metric fields.
+
+    Snowflake reports queueing as three separate waits -- provisioning a
+    warehouse, an overloaded warehouse, and repair -- and they are summed,
+    since from the query's side all three are time spent not running. A wait
+    that never happened comes back NULL, so the sum skips None rather than
+    reading it as a measured zero.
+    """
+    queued = [_as_ms(row.get(name)) for name in ("QUEUED_PROVISIONING_TIME",
+                                                 "QUEUED_OVERLOAD_TIME",
+                                                 "QUEUED_REPAIR_TIME")]
+    reported = [value for value in queued if value is not None]
+    return {
+        "engine_queue_ms": sum(reported) if reported else None,
+        "engine_planning_ms": _as_ms(row.get("COMPILATION_TIME")),
+        "engine_exec_ms": _as_ms(row.get("EXECUTION_TIME")),
+        "engine_total_ms": _as_ms(row.get("TOTAL_ELAPSED_TIME")),
+        # The query history carries no result-cache flag -- a hit shows up only
+        # indirectly, and every indirect signal also fires on an ordinary
+        # metadata-only query. Nothing honest can go here, so the column stays
+        # empty; use --sf-use-cached-result to control the behaviour instead of
+        # trying to infer it afterwards.
+        "engine_cached": None,
+    }
+
+
+def _sf_history_page(cursor, before) -> list:
+    """One page of query history, newest first, as dicts keyed by column name."""
+    if before is None:
+        cursor.execute(_SF_HISTORY_SQL)
+    else:
+        cursor.execute(_SF_HISTORY_SQL_BEFORE, (before,))
+    names = [d[0].upper() for d in cursor.description]
+    return [dict(zip(names, row)) for row in cursor.fetchall()]
+
+
+def _sf_history_rows(conn, query_ids: Sequence[str]) -> dict:
+    """
+    Return {query_id: row} for the ids that are still in the history.
+
+    Pages backwards from the newest query until every id is accounted for, the
+    history runs out, or the page backstop trips.
+    """
+    outstanding = set(query_ids)
+    found: dict = {}
+    before = None
+    cursor = conn.cursor()
+    try:
+        for _ in range(_SF_MAX_PAGES):
+            if not outstanding:
+                break
+            page = _sf_history_page(cursor, before)
+            if not page:
+                break
+            for row in page:
+                query_id = row.get("QUERY_ID")
+                if query_id in outstanding:
+                    outstanding.discard(query_id)
+                    found[query_id] = row
+            if len(page) < _SF_HISTORY_LIMIT:
+                break   # that was the end of the history, not a full page
+            oldest = min((row.get("END_TIME") for row in page
+                          if row.get("END_TIME") is not None), default=None)
+            if oldest is None or oldest == before:
+                break   # cannot advance the window; stop rather than spin
+            before = oldest
+    finally:
+        try:
+            cursor.close()
+        except Exception:
+            pass
+    return found
+
+
+def fetch_snowflake_metrics(config: SnowflakeConfig, results: List[Result],
+                            attempts: int = 3, wait: float = 3.0,
+                            connect=None) -> Tuple[int, int, str]:
+    """
+    Fill in engine-side timings from INFORMATION_SCHEMA.QUERY_HISTORY.
+
+    Returns (filled, wanted, problem), on the same contract as the other two
+    lookups: best effort, never fatal. The queries have already been measured,
+    so a history lookup that does not work just leaves those columns empty.
+    """
+    wanted = {r.query_id: r for r in results if r.query_id and r.status == "ok"}
+    if not wanted:
+        return 0, 0, "the driver reported no query ids"
+
+    if connect is None:
+        try:
+            import snowflake.connector  # noqa: PLC0415
+        except ImportError:
+            return 0, 0, "the snowflake-connector-python package is not installed"
+        connect = snowflake.connector.connect
+
+    filled = 0
+    problem = ""
+    pending = list(wanted)
+    conn = None
+    try:
+        conn = connect(**config.connect_kwargs())
+        for attempt in range(max(1, attempts)):
+            if not pending:
+                break
+            if attempt:
+                # The history view is current within seconds rather than
+                # instantly: a query that has only just finished can miss the
+                # first look.
+                time.sleep(wait)
+            found = _sf_history_rows(conn, pending)
+            missing: List[str] = []
+            for query_id in pending:
+                row = found.get(query_id)
+                if row is None:
+                    missing.append(query_id)
+                    continue
+                wanted[query_id].apply_metrics(_sf_metrics(row))
+                filled += 1
+            pending = missing
+    except Exception as exc:  # noqa: BLE001 - reported, never raised
+        problem = ("%s: %s" % (type(exc).__name__, exc)).replace("\n", " ")[:200]
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    if pending and not problem:
+        problem = "%d quer%s missing from the query history" % (
+            len(pending), "y" if len(pending) == 1 else "ies")
+    return filled, len(wanted), problem
 
 
 # --------------------------------------------------------------------------- #
@@ -725,6 +1518,7 @@ class WorkloadRunner:
 
     def _execute(self, result: Result, query: Query) -> None:
         result.started = time.monotonic() - self.t0
+        finished: Optional[float] = None
         with self.stats.lock:
             self.stats.started += 1
         try:
@@ -738,11 +1532,19 @@ class WorkloadRunner:
             exec_started = payload.get("exec_started")
             if exec_started is not None:
                 result.started = exec_started - self.t0
+            # Drivers that go back for engine-side metrics stamp the end of
+            # the query itself, so that extra round trip stays out of latency.
+            exec_finished = payload.get("exec_finished")
+            if exec_finished is not None:
+                finished = exec_finished - self.t0
+            result.apply_metrics(payload.get("metrics"))
         except BaseException as exc:  # noqa: BLE001 - recorded per query
             result.status = "error"
             result.error = ("%s: %s" % (type(exc).__name__, exc)).replace("\n", " ")[:300]
         finally:
-            result.finished = time.monotonic() - self.t0
+            if finished is None:
+                finished = time.monotonic() - self.t0
+            result.finished = finished
             with self.stats.lock:
                 self.stats.inflight -= 1
                 self.stats.completed += 1
@@ -1217,6 +2019,11 @@ def percentile(values: Sequence[float], pct: float) -> float:
     return ordered[lo] + (ordered[hi] - ordered[lo]) * (k - lo)
 
 
+def _cell(value: Optional[float]) -> str:
+    """An unreported engine metric is blank, never 0."""
+    return "" if value is None else "%.1f" % value
+
+
 def write_results(path: str, results: List[Result]) -> None:
     with open(path, "w", encoding="utf-8", newline="") as fh:
         writer = csv.writer(fh)
@@ -1224,7 +2031,9 @@ def write_results(path: str, results: List[Result]) -> None:
             [
                 "seq", "cycle", "second", "query_index", "query_name",
                 "scheduled_s", "submitted_s", "started_s", "finished_s",
-                "lag_ms", "latency_ms", "status", "rows", "query_id", "error",
+                "lag_ms", "latency_ms", "status", "rows", "query_id",
+                "engine_queue_ms", "engine_planning_ms", "engine_exec_ms",
+                "engine_total_ms", "engine_cached", "error",
             ]
         )
         for i, r in enumerate(sorted(results, key=lambda r: r.scheduled)):
@@ -1234,7 +2043,11 @@ def write_results(path: str, results: List[Result]) -> None:
                     "%.4f" % r.scheduled, "%.4f" % r.submitted,
                     "%.4f" % r.started, "%.4f" % r.finished,
                     "%.1f" % (r.lag * 1000), "%.1f" % (r.latency * 1000),
-                    r.status, r.rows, r.query_id, r.error,
+                    r.status, r.rows, r.query_id,
+                    _cell(r.engine_queue_ms), _cell(r.engine_planning_ms),
+                    _cell(r.engine_exec_ms), _cell(r.engine_total_ms),
+                    "" if r.engine_cached is None else int(r.engine_cached),
+                    r.error,
                 ]
             )
 
@@ -1297,16 +2110,67 @@ def print_summary(results: List[Result], wall: float,
             print("  ! p95 lag > 1s -- the engine or worker pool could not keep up "
                   "with the requested rate; raise --workers or lower the pattern.")
 
+    def _values(rows: Sequence[Result], attr: str) -> List[float]:
+        return [getattr(r, attr) for r in rows if getattr(r, attr) is not None]
+
+    # Everything above is client-perceived: measured in this process, from the
+    # call into the driver to the last row. What follows is the engine's own
+    # account of the same queries, so the two can be read against each other.
+    timed = [r for r in ok if any(getattr(r, f) is not None
+                                  for f in ENGINE_METRIC_FIELDS)]
+    if timed:
+        print("\nEngine-reported (ms)  -- %d of %d queries"
+              % (len(timed), len(ok)))
+        print("  %-20s %8s %8s %8s" % ("", "p50", "p95", "max"))
+        for label, attr in (("queueing", "engine_queue_ms"),
+                            ("planning", "engine_planning_ms"),
+                            ("execution", "engine_exec_ms"),
+                            ("engine total", "engine_total_ms")):
+            values = _values(ok, attr)
+            if values:
+                print("  %-20s %8.0f %8.0f %8.0f"
+                      % (label, percentile(values, 50), percentile(values, 95),
+                         max(values)))
+        outside = [r.latency * 1000 - r.engine_total_ms
+                   for r in ok if r.engine_total_ms is not None]
+        if outside:
+            print("  %-20s %8.0f %8.0f %8.0f"
+                  % ("outside the engine", percentile(outside, 50),
+                     percentile(outside, 95), max(outside)))
+            print("    (client-perceived latency minus the engine's own total: "
+                  "transport,\n     result fetch and driver time. A negative "
+                  "p50 means the two clocks\n     do not cover the same span, "
+                  "not that the query was faster than itself.)")
+        cached = [r for r in ok if r.engine_cached]
+        if cached:
+            print("  ! %d quer%s served from the engine's result cache"
+                  % (len(cached), "y" if len(cached) == 1 else "ies"))
+        if len(timed) < len(ok):
+            print("  ! %d quer%s no engine timings -- see the notes above"
+                  % (len(ok) - len(timed),
+                     "y has" if len(ok) - len(timed) == 1 else "ies have"))
+
     if ok:
         print("\nPer-query breakdown")
-        print("  %-28s %6s %8s %8s %8s" % ("query", "count", "p50 ms", "p95 ms", "max ms"))
+        header = "  %-28s %6s %8s %8s %8s" % ("query", "count", "p50 ms",
+                                              "p95 ms", "max ms")
+        if timed:
+            header += " %8s %8s" % ("plan p50", "eng p50")
+        print(header)
         by_query: dict = {}
         for r in ok:
-            by_query.setdefault((r.query_index, r.query_name), []).append(r.latency * 1000)
-        for (idx, name), lat in sorted(by_query.items()):
+            by_query.setdefault((r.query_index, r.query_name), []).append(r)
+        for (idx, name), group in sorted(by_query.items()):
+            lat = [r.latency * 1000 for r in group]
             label = ("[%d] %s" % (idx, name))[:28]
-            print("  %-28s %6d %8.0f %8.0f %8.0f"
-                  % (label, len(lat), percentile(lat, 50), percentile(lat, 95), max(lat)))
+            line = ("  %-28s %6d %8.0f %8.0f %8.0f"
+                    % (label, len(lat), percentile(lat, 50),
+                       percentile(lat, 95), max(lat)))
+            if timed:
+                for attr in ("engine_planning_ms", "engine_total_ms"):
+                    values = _values(group, attr)
+                    line += (" %8.0f" % percentile(values, 50)) if values else " %8s" % "-"
+            print(line)
 
     if failed:
         print("\nTop errors")
@@ -1373,8 +2237,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=42, help="RNG seed")
     p.add_argument("-o", "--out", default="results.csv", help="Per-query results CSV")
     p.add_argument("--log-file", help="Also write the per-second log to this file")
-    p.add_argument("--engine", choices=("e6data", "databricks", "dry-run"),
+    p.add_argument("--engine",
+                   choices=("e6data", "databricks", "starburst", "snowflake", "dry-run"),
                    default="e6data", help="Which engine to run the workload against")
+    p.add_argument("--engine-metrics", action="store_true",
+                   help="Also record what the engine says it spent per query "
+                        "-- queueing, planning, execution -- next to the "
+                        "client-perceived latency. On e6data this is one extra "
+                        "round trip per query, taken after the latency clock "
+                        "has stopped; on Databricks and Snowflake the numbers "
+                        "are read from the query history once the run is over")
     p.add_argument("--dry-run", action="store_true",
                    help="Shorthand for --engine dry-run (no connection, no credentials)")
     p.add_argument("--env-file", default=".env", help="File to load env vars from")
@@ -1398,6 +2270,40 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--dbx-use-cached-result", action="store_true",
                    help="Allow Databricks result caching (off by default, since "
                         "cached results bypass the warehouse entirely)")
+
+    s = p.add_argument_group("Starburst connection (falls back to env vars)")
+    s.add_argument("--sb-host", help="STARBURST_HOST (coordinator hostname)")
+    s.add_argument("--sb-port", type=int, help="STARBURST_PORT (default 443)")
+    s.add_argument("--sb-user", help="STARBURST_USER")
+    s.add_argument("--sb-password", help="STARBURST_PASSWORD (Galaxy token)")
+    s.add_argument("--sb-jwt", help="STARBURST_JWT (used instead of a password)")
+    s.add_argument("--sb-catalog", help="STARBURST_CATALOG")
+    s.add_argument("--sb-schema", help="STARBURST_SCHEMA")
+    s.add_argument("--sb-role", help="STARBURST_ROLE (Galaxy role name)")
+    s.add_argument("--sb-insecure", action="store_true",
+                   help="Talk plain HTTP with no auth (local Trino only)")
+
+    f = p.add_argument_group("Snowflake connection (falls back to env vars)")
+    f.add_argument("--sf-account", help="SNOWFLAKE_ACCOUNT (orgname-account_name)")
+    f.add_argument("--sf-user", help="SNOWFLAKE_USER")
+    f.add_argument("--sf-pat",
+                   help="SNOWFLAKE_PAT (programmatic access token -- preferred, "
+                        "since Snowflake is retiring password sign-in)")
+    f.add_argument("--sf-password",
+                   help="SNOWFLAKE_PASSWORD (single-factor sign-in, being "
+                        "retired by Snowflake; use --sf-pat instead)")
+    f.add_argument("--sf-private-key",
+                   help="SNOWFLAKE_PRIVATE_KEY_PATH (PEM file for key-pair "
+                        "auth, used instead of a password)")
+    f.add_argument("--sf-private-key-passphrase",
+                   help="SNOWFLAKE_PRIVATE_KEY_PASSPHRASE (for an encrypted key)")
+    f.add_argument("--sf-warehouse", help="SNOWFLAKE_WAREHOUSE")
+    f.add_argument("--sf-database", help="SNOWFLAKE_DATABASE")
+    f.add_argument("--sf-schema", help="SNOWFLAKE_SCHEMA")
+    f.add_argument("--sf-role", help="SNOWFLAKE_ROLE")
+    f.add_argument("--sf-use-cached-result", action="store_true",
+                   help="Allow Snowflake's result cache (off by default, since "
+                        "a cached result never reaches the warehouse)")
     return p
 
 
@@ -1416,6 +2322,44 @@ def databricks_config_from(args) -> DatabricksConfig:
         catalog=_pick(args.dbx_catalog, "DATABRICKS_CATALOG") or None,
         schema=_pick(args.dbx_schema, "DATABRICKS_SCHEMA") or None,
         use_cached_result=args.dbx_use_cached_result,
+    )
+
+
+def starburst_config_from(args) -> StarburstConfig:
+    host = _pick(args.sb_host, "STARBURST_HOST", "") or ""
+    host = host.replace("https://", "").replace("http://", "").rstrip("/")
+    return StarburstConfig(
+        host=host,
+        port=int(_pick(args.sb_port, "STARBURST_PORT", 443) or 443),
+        user=_pick(args.sb_user, "STARBURST_USER", "") or "",
+        password=_pick(args.sb_password, "STARBURST_PASSWORD", "") or "",
+        jwt=_pick(args.sb_jwt, "STARBURST_JWT", "") or "",
+        catalog=_pick(args.sb_catalog, "STARBURST_CATALOG") or None,
+        schema=_pick(args.sb_schema, "STARBURST_SCHEMA") or None,
+        role=_pick(args.sb_role, "STARBURST_ROLE") or None,
+        secure=not args.sb_insecure,
+    )
+
+
+def snowflake_config_from(args) -> SnowflakeConfig:
+    account = _pick(args.sf_account, "SNOWFLAKE_ACCOUNT", "") or ""
+    # Tolerate a pasted account URL -- the connector wants the bare identifier.
+    account = account.replace("https://", "").replace("http://", "").rstrip("/")
+    account = account.split(".snowflakecomputing.com")[0]
+    return SnowflakeConfig(
+        account=account,
+        user=_pick(args.sf_user, "SNOWFLAKE_USER", "") or "",
+        pat=_pick(args.sf_pat, "SNOWFLAKE_PAT", "") or "",
+        password=_pick(args.sf_password, "SNOWFLAKE_PASSWORD", "") or "",
+        private_key_path=_pick(args.sf_private_key,
+                               "SNOWFLAKE_PRIVATE_KEY_PATH", "") or "",
+        private_key_passphrase=_pick(args.sf_private_key_passphrase,
+                                     "SNOWFLAKE_PRIVATE_KEY_PASSPHRASE", "") or "",
+        warehouse=_pick(args.sf_warehouse, "SNOWFLAKE_WAREHOUSE") or None,
+        database=_pick(args.sf_database, "SNOWFLAKE_DATABASE") or None,
+        schema=_pick(args.sf_schema, "SNOWFLAKE_SCHEMA") or None,
+        role=_pick(args.sf_role, "SNOWFLAKE_ROLE") or None,
+        use_cached_result=args.sf_use_cached_result,
     )
 
 
@@ -1466,8 +2410,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.dry_run:
         args.engine = "dry-run"
 
+    if args.engine_metrics and args.engine == "dry-run":
+        print("! --engine-metrics needs a real engine; ignoring it.")
+        args.engine_metrics = False
+
     if args.engine == "dry-run":
         engine = DryRunEngine()
+    elif args.engine == "starburst":
+        config = starburst_config_from(args)
+        if config.secure:
+            config.validate()
+        engine = StarburstEngine(config, max_connections=args.workers,
+                                 collect_metrics=args.engine_metrics)
+        print("Connecting to starburst %s:%d (catalog=%s, schema=%s, role=%s)"
+              % (config.host, config.port, config.catalog, config.schema,
+                 config.role))
     elif args.engine == "databricks":
         config = databricks_config_from(args)
         config.validate()
@@ -1476,10 +2433,20 @@ def main(argv: Optional[List[str]] = None) -> int:
               "use_cached_result=%s)"
               % (config.host, config.http_path, config.catalog, config.schema,
                  config.session_configuration()["use_cached_result"]))
+    elif args.engine == "snowflake":
+        config = snowflake_config_from(args)
+        config.validate()
+        engine = SnowflakeEngine(config, max_connections=args.workers)
+        print("Connecting to snowflake %s (warehouse=%s, database=%s, schema=%s, "
+              "role=%s, auth=%s, use_cached_result=%s)"
+              % (config.account, config.warehouse, config.database, config.schema,
+                 config.role, config.auth_method(),
+                 config.session_parameters()["USE_CACHED_RESULT"].lower()))
     else:
         config = engine_config_from(args)
         config.validate()
-        engine = E6DataEngine(config, max_connections=args.workers)
+        engine = E6DataEngine(config, max_connections=args.workers,
+                              collect_metrics=args.engine_metrics)
         print("Connecting to e6data %s:%d (catalog=%s, database=%s, cluster=%s)"
               % (config.host, config.port, config.catalog, config.database,
                  config.cluster_name))
@@ -1521,6 +2488,30 @@ def main(argv: Optional[List[str]] = None) -> int:
     finally:
         engine.close()
     wall = time.monotonic() - started
+
+    if args.engine_metrics and args.engine == "starburst" and runner.results:
+        print("Reading planning times from the Starburst coordinator...")
+        filled, wanted, problem = fetch_starburst_metrics(config, runner.results)
+        print("  got timings for %d of %d quer%s"
+              % (filled, wanted, "y" if wanted == 1 else "ies"))
+        if problem:
+            print("  ! %s" % problem)
+
+    if args.engine_metrics and args.engine == "databricks" and runner.results:
+        print("Reading engine-side metrics from the Databricks query history...")
+        filled, wanted, problem = fetch_databricks_metrics(config, runner.results)
+        print("  got timings for %d of %d quer%s"
+              % (filled, wanted, "y" if wanted == 1 else "ies"))
+        if problem:
+            print("  ! %s" % problem)
+
+    if args.engine_metrics and args.engine == "snowflake" and runner.results:
+        print("Reading engine-side metrics from the Snowflake query history...")
+        filled, wanted, problem = fetch_snowflake_metrics(config, runner.results)
+        print("  got timings for %d of %d quer%s"
+              % (filled, wanted, "y" if wanted == 1 else "ies"))
+        if problem:
+            print("  ! %s" % problem)
 
     if runner.results:
         write_results(args.out, runner.results)

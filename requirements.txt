@@ -7,3 +7,19 @@ pyarrow>=14.0.0
 # runner uses (session_configuration, fetchmany) exists there. Pin higher
 # yourself if you want the newer client.
 databricks-sql-connector>=2.9.0
+
+# Optional: only imported when you pass --engine starburst. Starburst Galaxy
+# and Enterprise both speak the Trino client protocol.
+trino>=0.330.0
+
+# Optional: only imported for --engine-metrics on Databricks and Starburst,
+# which read their server-side timings over REST. The connectors already pull
+# it in, so this is normally a no-op.
+requests>=2.25.0
+
+# Optional: only imported when you pass --engine snowflake. The connector
+# already depends on cryptography, so key-pair auth needs nothing extra.
+# Note it pins urllib3 < 2, so installing it downgrades urllib3 for the whole
+# venv. The other three engines were re-checked against 1.26 and are fine, but
+# that is the reason to install this one deliberately rather than by default.
+snowflake-connector-python>=3.0.0
