@@ -21,6 +21,14 @@ QUERIES = "%s/queries.csv" % REPO
 PASS, FAIL = [], []
 
 
+def _raises(fn):
+    try:
+        fn()
+    except BaseException as exc:
+        return exc
+    return None
+
+
 def check(name, ok, detail=""):
     (PASS if ok else FAIL).append(name)
     print("  %s %-58s %s" % ("PASS" if ok else "FAIL", name, detail))
@@ -513,6 +521,238 @@ finally:
     del sys.modules["requests"]
 check("missing history reported, never raised",
       filled2 == 0 and "missing from the query history" in problem2, problem2)
+
+# --------------------------------------------------------------------------- #
+print("\n== 7c. starburst engine-reported metrics ==")
+# --------------------------------------------------------------------------- #
+
+# Duration parsing is where a Trino integration quietly goes wrong: 'ms' also
+# ends in 's', and '4.2m' is not 4.2 milliseconds.
+cases = [("4.20ms", 4.2), ("1.23s", 1230.0), ("2.00m", 120000.0),
+         ("500us", 0.5), ("1.5h", 5400000.0), ("0.00ns", 0.0),
+         (12, 12.0), ("", None), (None, None), ("bogus", None)]
+bad = [(t, rw._trino_ms(t), want) for t, want in cases if rw._trino_ms(t) != want
+       and not (rw._trino_ms(t) is None and want is None)]
+check("trino durations parsed, ms not confused with minutes", not bad, str(bad))
+
+sb = rw._sb_metrics({"queryStats": {
+    "elapsedTime": "3.50s", "queuedTime": "12.00ms", "analysisTime": "40.00ms",
+    "planningTime": "160.00ms", "executionTime": "3.20s"}})
+check("starburst planning is analysis + planning",
+      sb["engine_planning_ms"] == 200.0, "%r" % sb["engine_planning_ms"])
+check("starburst queue/exec/total mapped",
+      sb["engine_queue_ms"] == 12.0 and sb["engine_exec_ms"] == 3200.0
+      and sb["engine_total_ms"] == 3500.0)
+sb2 = rw._sb_metrics({"queryStats": {"elapsedTime": "1.00s"}})
+check("starburst planning absent stays blank", sb2["engine_planning_ms"] is None)
+
+
+class FakeSBResponse:
+    def __init__(self, status, payload=None):
+        self.status_code, self.payload = status, payload
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError("HTTP %d" % self.status_code)
+    def json(self): return self.payload
+
+
+class FakeSBRequests:
+    """Coordinator that has already forgotten one of the query ids."""
+    def __init__(self, forgotten): self.forgotten, self.calls = forgotten, 0
+    def get(self, url, headers=None, auth=None, timeout=None):
+        self.calls += 1
+        qid = url.rsplit("/", 1)[-1]
+        if qid == self.forgotten:
+            return FakeSBResponse(404)
+        return FakeSBResponse(200, {"queryStats": {
+            "elapsedTime": "2.00s", "queuedTime": "5.00ms",
+            "analysisTime": "10.00ms", "planningTime": "90.00ms",
+            "executionTime": "1.80s"}})
+
+
+sbcfg = rw.StarburstConfig(host="cluster.galaxy.starburst.io", port=443,
+                           user="u@example.com", password="tok", role="accountadmin")
+sys.modules["requests"] = FakeSBRequests(forgotten="sb-2")
+try:
+    sbres = [rw.Result(seq=i, cycle=0, second=0, query_index=i, query_name="q%d" % i,
+                       scheduled=0, submitted=0, started=0, finished=0.1,
+                       status="ok", query_id="sb-%d" % i) for i in range(3)]
+    f, w, prob = rw.fetch_starburst_metrics(sbcfg, sbres, attempts=1, wait=0)
+finally:
+    del sys.modules["requests"]
+check("starburst coordinator lookup fills what it can",
+      f == 2 and w == 3 and sbres[0].engine_planning_ms == 100.0,
+      "filled=%d wanted=%d plan=%r" % (f, w, sbres[0].engine_planning_ms))
+check("aged-out query reported, not raised",
+      "no longer held by the coordinator" in prob and sbres[2].engine_total_ms is None,
+      prob)
+
+check("starburst config rejects missing credentials",
+      isinstance(_raises(lambda: rw.StarburstConfig(host="h").validate()), SystemExit))
+check("starburst config accepts a jwt instead of a password",
+      rw.StarburstConfig(host="h", user="u", jwt="j").validate() is None)
+
+# --env-file points at nothing on purpose: the whole point of this check is
+# the *absence* of credentials, and the repo's own .env would supply them on
+# any machine where the engine is actually configured.
+NO_ENV = ["--env-file", "%s/no-such.env" % SCRATCH]
+
+code, so, se, el = cli(["--engine", "starburst", "--sequential",
+                        "--sb-host", "h"] + NO_ENV)
+check("starburst missing credentials exits cleanly",
+      code != 0 and "Missing Starburst credentials" in (so + se), (so + se)[-160:])
+
+# --------------------------------------------------------------------------- #
+print("\n== 7d. snowflake engine-reported metrics ==")
+# --------------------------------------------------------------------------- #
+
+# The three queue columns are summed: from the query's side, waiting for a
+# warehouse to provision and waiting behind an overloaded one are both waiting.
+m = rw._sf_metrics({"QUERY_ID": "a", "QUEUED_PROVISIONING_TIME": 120,
+                    "QUEUED_OVERLOAD_TIME": 30, "QUEUED_REPAIR_TIME": None,
+                    "COMPILATION_TIME": 45, "EXECUTION_TIME": 800,
+                    "TOTAL_ELAPSED_TIME": 995})
+check("snowflake metrics mapped", m["engine_queue_ms"] == 150.0
+      and m["engine_planning_ms"] == 45.0 and m["engine_exec_ms"] == 800.0
+      and m["engine_total_ms"] == 995.0, "queue=%r" % m["engine_queue_ms"])
+check("snowflake reports no cache flag", m["engine_cached"] is None)
+
+# All three NULL means Snowflake reported no queueing at all, which is not the
+# same as a measured zero -- the column must stay empty rather than read 0.
+m2 = rw._sf_metrics({"QUERY_ID": "b", "TOTAL_ELAPSED_TIME": 10})
+check("unreported queueing stays empty, not zero",
+      m2["engine_queue_ms"] is None and m2["engine_planning_ms"] is None)
+m3 = rw._sf_metrics({"QUERY_ID": "c", "QUEUED_OVERLOAD_TIME": 0,
+                     "TOTAL_ELAPSED_TIME": 10})
+check("a real zero wait is kept as zero", m3["engine_queue_ms"] == 0.0)
+
+
+# The history lookup against a stand-in account. One query is only published on
+# the second attempt, which is the eventual-consistency case.
+class FakeSFCursor:
+    description = [("QUERY_ID",), ("END_TIME",), ("QUEUED_OVERLOAD_TIME",),
+                   ("QUEUED_PROVISIONING_TIME",), ("QUEUED_REPAIR_TIME",),
+                   ("COMPILATION_TIME",), ("EXECUTION_TIME",),
+                   ("TOTAL_ELAPSED_TIME",)]
+
+    def __init__(self, conn): self.conn, self.rows = conn, []
+
+    def execute(self, sql, params=None):
+        self.conn.calls += 1
+        published = [q for q in self.conn.ids
+                     if not (q == self.conn.late and self.conn.calls == 1)]
+        self.rows = [(q, 1000 - i, 5, 10, None, 20, 70, 100)
+                     for i, q in enumerate(published)]
+
+    def fetchall(self): return self.rows
+    def close(self): pass
+
+
+class FakeSFConn:
+    def __init__(self, ids, late): self.ids, self.late, self.calls = ids, late, 0
+    def cursor(self): return FakeSFCursor(self)
+    def close(self): self.closed = True
+
+
+res = [rw.Result(seq=i, cycle=0, second=0, query_index=i, query_name="q%d" % i,
+                 scheduled=0, submitted=0, started=0, finished=0.1,
+                 status="ok", query_id="sf-%d" % i) for i in range(3)]
+res.append(rw.Result(seq=9, cycle=0, second=0, query_index=9, query_name="bad",
+                     scheduled=0, submitted=0, started=0, finished=0.1,
+                     status="error", query_id="sf-9"))
+cfg = rw.SnowflakeConfig(account="acme-prod", user="u", password="p",
+                         warehouse="wh")
+fake_conn = FakeSFConn(ids=["sf-0", "sf-1", "sf-2"], late="sf-2")
+filled, wanted, problem = rw.fetch_snowflake_metrics(
+    cfg, res, attempts=2, wait=0, connect=lambda **kw: fake_conn)
+check("snowflake history fills every successful query",
+      filled == 3 and wanted == 3 and not problem,
+      "filled=%d wanted=%d problem=%r" % (filled, wanted, problem))
+check("history retried for the query that lagged",
+      res[2].engine_exec_ms == 70.0 and fake_conn.calls == 2,
+      "%d calls" % fake_conn.calls)
+check("failed queries are not looked up", res[3].engine_total_ms is None)
+check("queue summed across columns on the real path",
+      res[0].engine_queue_ms == 15.0, "%r" % res[0].engine_queue_ms)
+
+res2 = [rw.Result(seq=0, cycle=0, second=0, query_index=0, query_name="q",
+                  scheduled=0, submitted=0, started=0, finished=0.1,
+                  status="ok", query_id="sf-0")]
+filled2, wanted2, problem2 = rw.fetch_snowflake_metrics(
+    cfg, res2, attempts=1, wait=0,
+    connect=lambda **kw: FakeSFConn(ids=["sf-0"], late="sf-0"))
+check("missing snowflake history reported, never raised",
+      filled2 == 0 and "missing from the query history" in problem2, problem2)
+
+
+def _boom(**kwargs):
+    raise RuntimeError("could not connect")
+
+
+filled3, wanted3, problem3 = rw.fetch_snowflake_metrics(
+    cfg, res2, attempts=1, wait=0, connect=_boom)
+check("a dead metrics connection never fails the run",
+      filled3 == 0 and "could not connect" in problem3, problem3)
+
+# Result caching is off unless asked for: a cached result never reaches the
+# warehouse and would make a load test meaningless.
+check("snowflake result cache off by default",
+      cfg.session_parameters()["USE_CACHED_RESULT"] == "FALSE")
+check("snowflake result cache can be turned on",
+      rw.SnowflakeConfig(use_cached_result=True)
+        .session_parameters()["USE_CACHED_RESULT"] == "TRUE")
+check("password auth sends a password, not a key",
+      cfg.connect_kwargs().get("password") == "p"
+      and "private_key" not in cfg.connect_kwargs()
+      and "token" not in cfg.connect_kwargs())
+
+# A PAT is handed over as `token` with its own authenticator -- putting it in
+# the password field authenticates as single-factor and is rejected by any
+# account that has password sign-in disabled.
+pat_cfg = rw.SnowflakeConfig(account="acme-prod", user="u", pat="tok", warehouse="wh")
+pk = pat_cfg.connect_kwargs()
+check("pat sent as token with its own authenticator",
+      pk.get("token") == "tok"
+      and pk.get("authenticator") == "PROGRAMMATIC_ACCESS_TOKEN"
+      and "password" not in pk, "%r" % sorted(pk))
+check("pat reported as the auth method", pat_cfg.auth_method() == "pat")
+
+# Precedence: a PAT wins over a stray password left in .env, so adding a token
+# is enough to switch auth without having to clear the old value first.
+both = rw.SnowflakeConfig(account="a", user="u", pat="tok", password="p")
+check("pat beats a leftover password",
+      both.connect_kwargs().get("token") == "tok"
+      and "password" not in both.connect_kwargs())
+check("key-pair beats a leftover password",
+      rw.SnowflakeConfig(account="a", user="u",
+                         private_key_path="/nope").auth_method() == "key-pair")
+check("any one credential satisfies validation",
+      rw.SnowflakeConfig(account="a", user="u", pat="t").validate() is None)
+
+# Credential validation, and the account-identifier normalisation that lets a
+# pasted console URL work.
+try:
+    rw.SnowflakeConfig(account="acme-prod").validate()
+    check("missing snowflake credentials rejected", False, "no SystemExit")
+except SystemExit as exc:
+    check("missing snowflake credentials rejected",
+          "user" in str(exc) and "token, private key or password" in str(exc),
+          str(exc))
+
+args = rw.build_parser().parse_args(
+    ["--engine", "snowflake", "--sf-account",
+     "https://acme-prod.snowflakecomputing.com/", "--sf-user", "u",
+     "--sf-pat", "tok", "--sf-warehouse", "wh"])
+sf = rw.snowflake_config_from(args)
+check("pasted snowflake account URL normalised", sf.account == "acme-prod",
+      sf.account)
+check("snowflake cli overrides reach the config",
+      sf.user == "u" and sf.pat == "tok" and sf.warehouse == "wh")
+
+code, so, se, el = cli(["--engine", "snowflake", "--sequential",
+                        "--sf-account", "acme-prod"] + NO_ENV)
+check("snowflake missing credentials exits cleanly",
+      code != 0 and "Missing Snowflake credentials" in (so + se), (so + se)[-160:])
 
 # --------------------------------------------------------------------------- #
 print("\n== 8. robustness: wedged queries must not hang the process ==")

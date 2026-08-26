@@ -127,6 +127,9 @@ until the clock stops it; `--repeat N` covers the pool N times.
 # Against Databricks -- same pattern, same queries, directly comparable
 .venv/bin/python run_workload.py --engine databricks -o results_dbx.csv
 
+# Against Snowflake -- likewise
+.venv/bin/python run_workload.py --engine snowflake -o results_sf.csv
+
 # Loop the pattern 10 times, pre-open 40 connections, cap concurrency
 .venv/bin/python run_workload.py --repeat 10 --prewarm 40 --workers 64
 
@@ -200,6 +203,9 @@ All from the `workload-runner` directory. Credentials come from `.env`; add
 # same baseline on Databricks -- directly comparable output
 .venv/bin/python run_workload.py --engine databricks --sequential -o results_dbx_seq.csv --log-file dbx_seq.log
 
+# same baseline on Snowflake, with its compile/execute split
+.venv/bin/python run_workload.py --engine snowflake --sequential --engine-metrics -o results_sf_seq.csv
+
 # no engine, no credentials -- sanity-check the pool
 .venv/bin/python run_workload.py --dry-run --sequential
 ```
@@ -237,6 +243,9 @@ done
 
 # Databricks, same pattern
 .venv/bin/python run_workload.py --engine databricks -o results_dbx.csv --log-file dbx.log
+
+# Snowflake, same pattern
+.venv/bin/python run_workload.py --engine snowflake -o results_sf.csv --log-file sf.log
 ```
 
 ### Compare two result CSVs
@@ -289,13 +298,13 @@ unless `--engine-metrics` was passed.
 `--engine-metrics` adds the engine's own account of each query next to the
 client's, so a slow query can be attributed rather than guessed at:
 
-| Column | e6data | Databricks |
-|---|---|---|
-| `engine_queue_ms` | `executionQueueingTime` | `queue_end_time_ms` minus the queue start; empty when no queue end is reported |
-| `engine_planning_ms` | `parsing_time` | `compilation_time_ms` |
-| `engine_exec_ms` | `total_query_time` | `execution_time_ms` |
-| `engine_total_ms` | `totalClientQueryTime` | `total_time_ms` |
-| `engine_cached` | `is_cached` | `result_from_cache` |
+| Column | e6data | Databricks | Starburst | Snowflake |
+|---|---|---|---|---|
+| `engine_queue_ms` | `executionQueueingTime` | `queue_end_time_ms` minus the queue start; empty when no queue end is reported | `queuedTime` | `QUEUED_PROVISIONING_TIME` + `QUEUED_OVERLOAD_TIME` + `QUEUED_REPAIR_TIME` |
+| `engine_planning_ms` | `parsing_time` | `compilation_time_ms` | `analysisTime` + `planningTime` | `COMPILATION_TIME` |
+| `engine_exec_ms` | `total_query_time` | `execution_time_ms` | `executionTime` | `EXECUTION_TIME` |
+| `engine_total_ms` | `totalClientQueryTime` | `total_time_ms` | `elapsedTime` | `TOTAL_ELAPSED_TIME` |
+| `engine_cached` | `is_cached` | `result_from_cache` | *not reported* | *not reported* |
 
 Two e6data field names are counterintuitive and worth knowing before you read
 the CSV. **`total_query_time` is the execution slice, not the total** — it comes
@@ -354,6 +363,14 @@ Where they come from differs by engine, and so does the cost:
   taken *after* the latency clock has stopped. Asking for the split does not
   inflate the number being split, but it is an extra call per query: at high
   rates it is load the engine would not otherwise see.
+- **Starburst** — queue and elapsed time ride along with the query responses
+  in the Trino client protocol, so they cost nothing. Planning and execution
+  are not in that payload and are read afterwards from the coordinator's
+  `GET /v1/query/{queryId}`, one request per query. A coordinator that has
+  already aged the query out of memory returns 404, and those rows keep only
+  the free stats. Trino splits the planning phase into `analysisTime` (parse,
+  resolve, check) and `planningTime` (optimise); neither alone is what the
+  other engines call planning, so the column carries their sum.
 - **Databricks** — nothing is asked during the run. Once it is over, the
   statement ids are looked up in the workspace query history
   (`GET /api/2.0/sql/history/queries`, `include_metrics=true`, 100 ids per
@@ -361,8 +378,19 @@ Where they come from differs by engine, and so does the cost:
   is eventually consistent, so the lookup retries a few times for queries that
   have not appeared yet. Requires a connector new enough to expose
   `cursor.query_id` (3.x+).
+- **Snowflake** — also nothing during the run. Afterwards the query ids
+  (`cursor.sfqid`) are matched against `INFORMATION_SCHEMA.QUERY_HISTORY`,
+  which is current within seconds; `ACCOUNT_USAGE.QUERY_HISTORY` carries the
+  same columns but can lag 45 minutes, which is no use at the end of a run.
+  The table function's `RESULT_LIMIT` caps at 10000 rows *before* any `WHERE`
+  is applied, so the lookup pages backwards through the history window and
+  matches ids client-side rather than filtering in SQL — filtering there would
+  silently drop rows on a run longer than the cap. Queueing is reported as
+  three separate waits (provisioning, overloaded, repair) and the column
+  carries their sum, since from the query's side all three are time spent not
+  running.
 
-Neither path can fail a run: the queries have already been measured, and a
+No lookup path can fail a run: the queries have already been measured, and a
 lookup that does not work just leaves those columns empty.
 
 The summary gains a matching block, plus `outside the engine` — client-perceived
@@ -418,6 +446,33 @@ Two things to check before trusting a result:
 
 ## Other engines
 
-`E6DataEngine` is the only engine-specific piece — a class with `warmup`, `run`
-and `close`. Adding Databricks, Trino or Snowflake means writing a sibling class
-with the same three methods and picking it in `main()`.
+Four engines ship: `--engine e6data` (default), `--engine databricks`,
+`--engine starburst` and `--engine snowflake`. Each is a `PooledEngine`
+subclass supplying `_connect` and `run`; adding another means writing a
+sibling class with the same two methods, a config dataclass, and a branch in
+`main()`.
+
+Starburst Galaxy and Enterprise are both driven through the Trino client.
+Galaxy scopes privileges by role, so `STARBURST_ROLE` is passed through as
+Trino's `system=ROLE{name}`, and Galaxy usernames often already carry the role
+after a slash (`you@company.com/accountadmin`). Authenticate with either
+`STARBURST_PASSWORD` (the Galaxy token) or `STARBURST_JWT`; `--sb-insecure`
+drops TLS and auth entirely for a local Trino.
+
+Snowflake takes the `orgname-account_name` identifier in `SNOWFLAKE_ACCOUNT`; a
+pasted console URL is trimmed down to it, so `https://acme-prod.snowflakecomputing.com/`
+works too. Snowflake is retiring single-factor password sign-in, so there are three ways
+in and the password is the last resort: `SNOWFLAKE_PAT` (a programmatic access
+token — handed to the connector as `token` under the
+`PROGRAMMATIC_ACCESS_TOKEN` authenticator, *not* as a password),
+`SNOWFLAKE_PRIVATE_KEY_PATH` pointing at a PEM key for key-pair auth (plus
+`SNOWFLAKE_PRIVATE_KEY_PASSPHRASE` if it is encrypted — the connector already
+depends on `cryptography`, so this needs no extra install), or
+`SNOWFLAKE_PASSWORD` on an account that still permits it. Set more than one and
+the token wins, then the key, then the password, so dropping a token into an
+existing `.env` switches auth without having to clear the old value first. The
+connection banner prints which one was used. **The result
+cache is disabled by default**, as on Databricks: Snowflake answers a repeated
+query from cache in milliseconds without waking the warehouse, which would hide
+the thing a load test is measuring. Pass `--sf-use-cached-result` if you
+specifically want to measure that path.
